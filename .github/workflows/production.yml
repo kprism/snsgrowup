@@ -1,0 +1,55 @@
+name: Production CI and deploy
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: snsgrowup-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Django checks and tests
+        run: |
+          cp .env.example .env
+          docker compose up -d db redis
+          docker compose build web
+          docker compose run --rm --no-deps web python manage.py check
+          docker compose run --rm --no-deps web python manage.py test
+      - if: always()
+        run: docker compose down -v
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/801285688245/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+          service_account: github-deploy@snsgrowup.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Build and deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="asia-northeast3-docker.pkg.dev/snsgrowup/snsgrowup/web:$GITHUB_SHA"
+          OLD=$(gcloud run services describe snsgrowup --region=asia-northeast3 --format='value(status.traffic[0].revisionName)')
+          BUILD_DIR=$(mktemp -d)
+          git archive HEAD | tar -x -C "$BUILD_DIR"
+          gcloud builds submit "$BUILD_DIR" --project=snsgrowup --region=asia-northeast3 --tag="$IMAGE" --gcs-source-staging-dir=gs://snsgrowup_cloudbuild/source
+          gcloud run deploy snsgrowup --project=snsgrowup --region=asia-northeast3 --image="$IMAGE" --quiet
+          URL=$(gcloud run services describe snsgrowup --region=asia-northeast3 --format='value(status.url)')
+          if ! curl --fail --silent --show-error --location --retry 5 --retry-all-errors --max-time 60 "$URL/" -o /dev/null; then
+            gcloud run services update-traffic snsgrowup --region=asia-northeast3 --to-revisions="$OLD=100"
+            exit 1
+          fi
