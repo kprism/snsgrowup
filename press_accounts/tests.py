@@ -42,7 +42,7 @@ class RSSCollectionTests(TestCase):
         self.assertEqual(first["percent"], 43)
         self.assertEqual(first["article_count"], 3)
         self.assertEqual(self.begin(), url)
-        self.assertContains(self.client.get(reverse("press_accounts:rss_dashboard")), first["task_id"])
+        self.assertEqual(self.client.get(reverse("press_accounts:rss_dashboard")).context["active_task_id"], first["task_id"])
         self.assertEqual(self.client.post(url).json()["current"], 6)
         done = self.client.post(url).json()
         self.assertEqual((done["state"], done["created"], done["percent"]), ("SUCCESS", 7, 100))
