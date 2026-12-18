@@ -13,6 +13,7 @@ from publishing.models import PublishingTask
 from . import facebook_oauth
 from .forms import SocialAccountForm
 from .models import SocialAccount
+from .connection_helpers import connection_account, connection_failed, save_connection
 
 
 @login_required
@@ -23,29 +24,7 @@ def account_list(request):
 
 @login_required
 def account_create(request):
-    if request.method == "POST":
-        form = SocialAccountForm(request.POST)
-        if form.is_valid():
-            account = form.save(commit=False)
-            account.user = request.user
-            account.save()
-
-            platform_code = account.platform.code
-            if platform_code == "instagram":
-                messages.success(request, "Instagram 계정이 등록되었습니다. 이제 공식 API 연결을 진행합니다.")
-                return redirect("social_channels:instagram_connect", pk=account.pk)
-            if platform_code == "facebook":
-                messages.success(request, "Facebook 계정이 등록되었습니다. 이제 공식 API 연결을 진행합니다.")
-                return redirect("social_channels:facebook_connect", pk=account.pk)
-            if platform_code == "youtube":
-                messages.success(request, "YouTube 계정이 등록되었습니다. 이제 Google 공식 API 연결을 진행합니다.")
-                return redirect("social_channels:youtube_connect", pk=account.pk)
-
-            messages.success(request, "SNS 계정이 등록되었습니다. 채널 목록에서 다음 연결 단계를 진행해 주세요.")
-            return redirect("social_channels:account_list")
-    else:
-        form = SocialAccountForm()
-    return render(request, "social_channels/account_form.html", {"form": form})
+    return render(request, "social_channels/account_choose.html")
 
 
 @login_required
@@ -78,26 +57,26 @@ def _facebook_callback_uri(request):
 
 @login_required
 def facebook_connect(request, pk):
-    account = get_object_or_404(SocialAccount.objects.select_related("platform"), pk=pk, user=request.user)
-    if account.platform.code != "facebook":
-        return HttpResponseBadRequest("Facebook 계정만 연결할 수 있습니다.")
-
+    account = connection_account(request, "facebook", pk)
     redirect_uri = _facebook_callback_uri(request)
     if not facebook_oauth.is_configured():
-        return render(
-            request,
-            "social_channels/facebook_connect.html",
-            {"account": account, "configured": False, "redirect_uri": redirect_uri},
-        )
+        return render(request, "social_channels/connection_unavailable.html", {
+            "brand": "Facebook", "redirect_uri": redirect_uri,
+            "configuration_names": "META_APP_ID, META_APP_SECRET, META_LOGIN_CONFIG_ID",
+        })
 
+    request.session.pop(f"facebook_pages_{account.pk}", None)
+    request.session.pop(f"facebook_profile_{account.pk}", None)
     state = secrets.token_urlsafe(32)
     request.session["facebook_oauth_state"] = state
     request.session["facebook_oauth_account_id"] = account.pk
     request.session.modified = True
 
-    account.connection_status = SocialAccount.ConnectionStatus.PENDING
-    account.last_connection_error = ""
-    account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
+    # Keep a working connection intact until authorization succeeds.
+    if account.pk and not account.is_connected:
+        account.connection_status = SocialAccount.ConnectionStatus.PENDING
+        account.last_connection_error = ""
+        account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
     return redirect(facebook_oauth.authorization_url(redirect_uri=redirect_uri, state=state))
 
 
@@ -107,34 +86,19 @@ def facebook_callback(request):
     expected_state = request.session.pop("facebook_oauth_state", None)
     request.session.modified = True
 
-    if not account_id:
+    if account_id is None:
         messages.error(request, "Facebook 연결 세션이 만료되었습니다. 채널 화면에서 다시 시작해 주세요.")
         return redirect("social_channels:account_list")
 
-    account = get_object_or_404(
-        SocialAccount.objects.select_related("platform"),
-        pk=account_id,
-        user=request.user,
-        platform__code="facebook",
-    )
-
+    account = connection_account(request, "facebook", account_id)
     if not expected_state or request.GET.get("state") != expected_state:
-        account.connection_status = SocialAccount.ConnectionStatus.ERROR
-        account.last_connection_error = "OAuth 상태값이 일치하지 않습니다. 다시 연결해 주세요."
-        account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
-        messages.error(request, account.last_connection_error)
-        return redirect("social_channels:account_list")
-
+        return connection_failed(request, account, "Invalid OAuth state", "연결 시간이 만료되었습니다. 다시 연결해 주세요.")
     if request.GET.get("error"):
-        account.connection_status = SocialAccount.ConnectionStatus.ERROR
-        account.last_connection_error = request.GET.get("error_description", "Facebook 연결이 취소되거나 거부되었습니다.")
-        account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
-        messages.error(request, account.last_connection_error)
-        return redirect("social_channels:account_list")
+        return connection_failed(request, account, "Authorization declined", "연결이 취소되었습니다. 다시 연결해 주세요.")
 
     code = request.GET.get("code")
     if not code:
-        return HttpResponseBadRequest("인증 코드가 없습니다.")
+        return connection_failed(request, account, "Missing authorization code", "연결이 완료되지 않았습니다. 다시 시도해 주세요.")
 
     redirect_uri = _facebook_callback_uri(request)
     try:
@@ -144,11 +108,7 @@ def facebook_callback(request):
         permissions = facebook_oauth.fetch_permissions(access_token=user_access_token)
         pages = facebook_oauth.fetch_managed_pages(access_token=user_access_token)
     except (facebook_oauth.FacebookOAuthError, KeyError) as exc:
-        account.connection_status = SocialAccount.ConnectionStatus.ERROR
-        account.last_connection_error = str(exc)
-        account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
-        messages.error(request, f"Facebook 연결에 실패했습니다: {exc}")
-        return redirect("social_channels:account_list")
+        return connection_failed(request, account, type(exc).__name__, "Facebook 연결에 실패했습니다. 다시 시도해 주세요.")
 
     expires_at = facebook_oauth.expiry_datetime(token_data)
     request.session[f"facebook_pages_{account.pk}"] = pages
@@ -161,23 +121,14 @@ def facebook_callback(request):
     request.session.modified = True
 
     if not pages:
-        account.connection_status = SocialAccount.ConnectionStatus.ERROR
-        account.last_connection_error = (
-            "관리 가능한 Facebook 페이지를 찾지 못했습니다. "
-            "페이지 관리자 권한과 pages_show_list 권한을 확인해 주세요."
-        )
-        account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
-        messages.error(request, account.last_connection_error)
-        return redirect("social_channels:account_list")
+        return connection_failed(request, account, "No eligible accounts", "관리할 수 있는 Facebook 페이지가 없습니다. 페이지 관리 권한을 확인해 주세요.")
 
     return redirect("social_channels:facebook_page_select", pk=account.pk)
 
 
 @login_required
 def facebook_page_select(request, pk):
-    account = get_object_or_404(SocialAccount.objects.select_related("platform"), pk=pk, user=request.user)
-    if account.platform.code != "facebook":
-        return HttpResponseBadRequest("Facebook 계정만 연결할 수 있습니다.")
+    account = connection_account(request, "facebook", pk)
 
     session_key = f"facebook_pages_{account.pk}"
     pages = request.session.get(session_key) or []
@@ -192,19 +143,16 @@ def facebook_page_select(request, pk):
         if not selected:
             messages.error(request, "연결할 Facebook 페이지를 선택해 주세요.")
         else:
-            account.external_account_id = selected["id"]
-            account.profile_name = selected["name"]
-            account.profile_url = selected.get("link") or f"https://www.facebook.com/{selected['id']}"
-            account.access_token = selected["access_token"]
-            account.token_expires_at = None
-            account.connected_at = timezone.now()
-            account.connection_status = SocialAccount.ConnectionStatus.CONNECTED
-            account.last_connection_error = ""
-            account.granted_scopes = profile.get("permissions") or []
-            account.save()
+            account = save_connection(request, account, selected["id"], selected.get("link") or f"https://www.facebook.com/{selected['id']}",
+                profile_name=selected["name"],
+                access_token=selected["access_token"], granted_scopes=profile.get("permissions") or [],
+                token_expires_at=None, connected_at=timezone.now(),
+                connection_status=SocialAccount.ConnectionStatus.CONNECTED, last_connection_error="")
+            if account is None:
+                return redirect("social_channels:account_list")
 
             request.session.pop(session_key, None)
-            request.session.pop(f"facebook_profile_{account.pk}", None)
+            request.session.pop(f"facebook_profile_{pk}", None)
             request.session.modified = True
 
             PublishingTask.objects.filter(

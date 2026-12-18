@@ -16,7 +16,7 @@
   {% csrf_token %}
   <section class="panel compact-panel">
     <div class="panel-head">
-      <div><h2>관리 가능한 페이지</h2><p>선택한 페이지의 Page ID와 Page Access Token이 저장됩니다.</p></div>
+      <div><h2>관리 가능한 페이지</h2><p>연결할 페이지를 선택해 주세요.</p></div>
       <span class="count-chip">{{ pages|length }}개</span>
     </div>
     <div class="facebook-page-grid">
@@ -30,8 +30,6 @@
         <div class="facebook-page-info">
           <strong>{{ page.name }}</strong>
           <span>{{ page.category|default:"Facebook 페이지" }}</span>
-          <small>Page ID {{ page.id }}</small>
-          {% if page.tasks %}<small>권한: {{ page.tasks|join:", " }}</small>{% endif %}
         </div>
       </label>
       {% endfor %}
