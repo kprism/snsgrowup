@@ -40,22 +40,23 @@
 
 {% if messages %}{% for message in messages %}<div class="notice{% if message.tags == 'warning' or message.tags == 'error' %} notice-error{% endif %}">{{ message }}</div>{% endfor %}{% endif %}
 
-<div class="publish-making-backdrop" id="publishMakingModal" role="status" aria-live="polite" aria-label="콘텐츠 제작 진행 상태">
+<div class="publish-making-backdrop" id="publishMakingModal" style="display:none" role="status" aria-live="polite" aria-label="콘텐츠 제작 진행 상태">
   <div class="publish-making-modal">
     <div class="publish-making-inner">
       <div class="publish-making-icon">S</div>
       <div class="publish-making-title">콘텐츠를 제작하고 있습니다.</div>
       <div class="publish-making-copy" id="makingCopy">선택한 채널에 맞게 콘텐츠를 준비하고 있습니다.</div>
-      <div class="publish-making-percent" id="makingPercent">1%</div>
-      <div class="publish-making-track"><span id="makingBar" style="width:1%"></span></div>
-      <div class="publish-making-step" id="makingStep">콘텐츠 분석 · 예상 진행률</div>
+      <div class="publish-making-percent" id="makingPercent">0%</div>
+      <div class="publish-making-track"><span id="makingBar" style="width:0%"></span></div>
+      <div class="publish-making-step" id="makingStep">실제 처리 상태</div>
     </div>
   </div>
 </div>
 
-<section class="panel compact-panel" id="publishResult" data-status-url="{% url 'publishing:publish_status' batch.pk %}">
+<section class="panel compact-panel" id="publishResult" data-status-url="{% url 'publishing:publish_status' batch.pk %}" data-step-url="{% url 'publishing:publish_step' batch.pk %}" data-web="{% if web_facebook %}1{% else %}0{% endif %}">
   <div class="panel-head"><div><h2 id="publishTitle">게시 중입니다</h2><p id="publishMessage">콘텐츠 제작 및 SNS 전송을 준비하고 있습니다.</p></div><strong id="publishPercent">0%</strong></div>
   <div class="panel-body">
+    <form id="publishCsrf" hidden>{% csrf_token %}</form>
     <div class="publishing-progress large"><span id="publishBar" style="width:0%"></span></div>
     <div class="task-table-wrap" style="margin-top:16px">
       <table class="task-table">
@@ -63,7 +64,7 @@
         <tbody id="publishRows"><tr><td colspan="4" class="table-empty">게시 결과를 확인하고 있습니다.</td></tr></tbody>
       </table>
     </div>
-    <div class="sticky-action-bar" id="publishActions" hidden>
+    <div class="sticky-action-bar" id="publishActions">
       <a class="button soft" href="{% url 'publishing:batch_detail' batch.pk %}">상세 기록</a>
       <a class="button primary" href="{% url 'contents:content_list' %}">다른 콘텐츠 게시</a>
     </div>
@@ -83,104 +84,70 @@
   const makingBar = document.getElementById('makingBar');
   const makingCopy = document.getElementById('makingCopy');
   const makingStep = document.getElementById('makingStep');
-  const startedAt = Date.now();
-  let backendPercent = 0;
-  let visualPercent = 1;
-  let finished = false;
-
-  const escapeHtml = value => String(value || '').replace(/[&<>'\"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','\"':'&quot;'}[char]));
-
-  const estimatedPercent = () => {
-    const elapsed = (Date.now() - startedAt) / 1000;
-    if (elapsed < 4) return 1 + elapsed * 3.5;          // 1 → 15
-    if (elapsed < 14) return 15 + (elapsed - 4) * 2.7; // 15 → 42
-    if (elapsed < 32) return 42 + (elapsed - 14) * 1.9;// 42 → 76
-    if (elapsed < 55) return 76 + (elapsed - 32) * .65;// 76 → 91
-    return Math.min(96, 91 + (elapsed - 55) * .12);     // completion wait
+  const csrf = document.querySelector('#publishCsrf [name=csrfmiddlewaretoken]').value;
+  let errors = 0;
+  const escapeHtml = value => String(value || '').replace(/[&<>'"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
+  const paintModal = (value, copy) => {
+    makingPercent.textContent = value + '%';
+    makingBar.style.width = value + '%';
+    makingCopy.textContent = copy;
+    makingStep.textContent = '실제 완료 건수 기준';
   };
-
-  const paintModal = value => {
-    const safe = Math.max(1, Math.min(100, Math.round(value)));
-    makingPercent.textContent = `${safe}%`;
-    makingBar.style.width = `${safe}%`;
-    if (safe < 20) {
-      makingCopy.textContent = '선택한 콘텐츠와 SNS 채널을 분석하고 있습니다.';
-      makingStep.textContent = '콘텐츠 분석 · 예상 진행률';
-    } else if (safe < 55) {
-      makingCopy.textContent = '채널에 맞는 게시물과 영상·음성을 제작하고 있습니다.';
-      makingStep.textContent = 'AI 콘텐츠 제작 · 예상 진행률';
-    } else if (safe < 90) {
-      makingCopy.textContent = '제작된 콘텐츠를 SNS 채널로 전송하고 있습니다.';
-      makingStep.textContent = 'SNS 전송 · 예상 진행률';
-    } else {
-      makingCopy.textContent = '게시 결과를 확인하고 있습니다.';
-      makingStep.textContent = '마무리 확인 · 예상 진행률';
-    }
-  };
-
-  const animateProgress = () => {
-    if (finished) return;
-    const target = Math.max(backendPercent, estimatedPercent());
-    visualPercent = Math.max(visualPercent, Math.min(96, target));
-    paintModal(visualPercent);
-    window.setTimeout(animateProgress, 250);
-  };
-
-  const closeModal = () => {
-    finished = true;
-    paintModal(100);
-    makingCopy.textContent = '콘텐츠 제작과 전송이 완료되었습니다.';
-    makingStep.textContent = '완료';
-    window.setTimeout(() => {
-      modal.classList.add('is-done');
-      window.setTimeout(() => { modal.hidden = true; }, 320);
-    }, 450);
-  };
-
   const render = data => {
-    backendPercent = Math.max(backendPercent, Number(data.percent || 0));
-    percent.textContent = `${data.percent}%`;
-    bar.style.width = `${data.percent}%`;
+    percent.textContent = data.percent + '%';
+    bar.style.width = data.percent + '%';
     rows.innerHTML = data.tasks.map(task => {
-      let result = '<span class="muted-text">처리 중</span>';
-      if (task.url) result = `<a href="${escapeHtml(task.url)}" target="_blank" rel="noopener">게시물 열기</a>`;
-      else if (task.error) result = `<span class="task-error">${escapeHtml(task.error)}</span>`;
-      return `<tr><td><strong>${escapeHtml(task.content)}</strong></td><td>${escapeHtml(task.channel)}</td><td><span class="status-chip status-${escapeHtml(task.status)}">${escapeHtml(task.status_label)}</span></td><td>${result}</td></tr>`;
+      let result = '<span class="muted-text">대기 중</span>';
+      if (task.url && /^https:\/\//.test(task.url)) result = '<a href="' + escapeHtml(task.url) + '" target="_blank" rel="noopener">게시물 열기</a>';
+      else if (task.error) result = '<span class="task-error">' + escapeHtml(task.error) + '</span>';
+      else if (task.eta_seconds > 0) result = '<span class="muted-text">약 ' + task.eta_seconds + '초 후 예정</span>';
+      else if (task.status === 'processing') result = '<span class="muted-text">SNS 응답 확인 중</span>';
+      return '<tr><td><strong>' + escapeHtml(task.content) + '</strong></td><td>' + escapeHtml(task.channel) + '</td><td><span class="status-chip status-' + escapeHtml(task.status) + '">' + escapeHtml(task.status_label) + '</span></td><td>' + result + '</td></tr>';
     }).join('');
-
     if (data.done) {
-      closeModal();
-      actions.hidden = false;
-      if (data.failed || data.connection_required) {
-        title.textContent = '게시 결과를 확인해 주세요';
-        message.textContent = `성공 ${data.success}건 · 실패 ${data.failed + data.connection_required}건`;
-      } else {
-        title.textContent = '게시가 완료되었습니다';
-        message.textContent = `SNS 게시 ${data.success}건이 완료되었습니다.`;
-      }
-      return true;
+      modal.style.display = 'none';
+      title.textContent = data.failed || data.connection_required ? '게시 결과를 확인해 주세요' : '게시가 완료되었습니다';
+      message.textContent = '성공 ' + data.success + '건 · 실패 ' + (data.failed + data.connection_required) + '건';
+      return;
     }
-    title.textContent = '게시 중입니다';
-    message.textContent = `전체 ${data.total}건 중 ${data.success}건 완료`;
-    return false;
+    title.textContent = data.processing ? '게시 중입니다' : '게시 대기 중입니다';
+    message.textContent = '전체 ' + data.total + '건 중 ' + data.success + '건 게시 완료';
+    if (!data.can_advance && !data.processing && data.pending && !data.tasks.some(t=>t.eta_seconds>0)) {
+      message.textContent += ' · 대기 작업은 상세 기록에서 확인해 주세요.';
+    }
   };
-
   const poll = async () => {
     try {
-      const response = await fetch(shell.dataset.statusUrl, {credentials:'same-origin'});
+      const response = await fetch(shell.dataset.statusUrl,{credentials:'same-origin',cache:'no-store'});
+      if (!response.ok || response.redirected) throw new Error('게시 상태를 확인하지 못했습니다.');
       const data = await response.json();
-      if (!response.ok) throw new Error(data.message || '게시 상태를 확인하지 못했습니다.');
-      if (!render(data)) window.setTimeout(poll, 700);
+      render(data);
+      errors = 0;
+      if (data.done) return;
+      if (shell.dataset.web === '1' && data.can_advance) {
+        modal.style.display = 'flex';
+        paintModal(data.percent, 'Facebook API로 게시하고 있습니다.');
+        const controller = new AbortController();
+        const timer = setTimeout(()=>controller.abort(),40000);
+        try {
+          const result = await fetch(shell.dataset.stepUrl,{method:'POST',credentials:'same-origin',headers:{'X-CSRFToken':csrf},signal:controller.signal});
+          if (!result.ok || result.redirected) throw new Error('게시 요청 상태를 확인할 수 없습니다.');
+        } finally {
+          clearTimeout(timer);
+          modal.style.display = 'none';
+        }
+        window.setTimeout(poll, 250);
+      } else {
+        modal.style.display = 'none';
+        window.setTimeout(poll, 1500);
+      }
     } catch (error) {
-      makingCopy.textContent = '처리 상태를 다시 확인하고 있습니다.';
-      makingStep.textContent = '연결 재확인 · 예상 진행률';
-      title.textContent = '상태 확인이 지연되고 있습니다';
-      message.textContent = error.message;
-      window.setTimeout(poll, 1800);
+      modal.style.display = 'none';
+      title.textContent = '게시 상태 확인 지연';
+      message.textContent = '실제 SNS 페이지 및 상세 기록을 확인해 주세요. 중복 게시에 주의하세요.';
+      if (++errors < 3) window.setTimeout(poll, 2000);
     }
   };
-
-  animateProgress();
   poll();
 })();
 </script>

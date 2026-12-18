@@ -50,6 +50,21 @@ def _absolute_image_url(request, content):
     return request.build_absolute_uri(path)
 
 
+@login_required
+def article_image(request, name):
+    item = get_object_or_404(ContentItem, owner=request.user, representative_image=name)
+    try:
+        with item.representative_image.open("rb") as image:
+            raw = image.read()
+        with Image.open(BytesIO(raw)) as source:
+            content_type = Image.MIME.get(source.format, "application/octet-stream")
+        response = HttpResponse(raw, content_type=content_type)
+        response["Cache-Control"] = "private, max-age=300"
+        return response
+    except (OSError, ValueError):
+        return HttpResponse(status=404)
+
+
 def instagram_media(request, pk, token):
     """Public, short-lived JPEG endpoint so Meta can fetch an RSS image."""
     try:
@@ -64,7 +79,7 @@ def instagram_media(request, pk, token):
         return HttpResponse(status=404)
 
     try:
-        with Image.open(content.representative_image.path) as source:
+        with content.representative_image.open('rb') as image_file, Image.open(image_file) as source:
             image = source.convert("RGB")
             output = BytesIO()
             image.save(output, format="JPEG", quality=92, optimize=True)
@@ -200,8 +215,10 @@ def ai_facebook_draft(request):
     content = get_object_or_404(ContentItem, pk=content_id, owner=request.user)
     try:
         draft = generate_facebook_post(title=content.title, body=content.body, source_url=content.source_url)
-    except Exception as exc:
+    except ValueError as exc:
         return JsonResponse({"ok": False, "message": str(exc)}, status=400)
+    except Exception:
+        return JsonResponse({"ok": False, "message": "AI 생성에 실패했습니다. 잠시 후 다시 시도해 주세요."}, status=400)
 
     return JsonResponse({"ok": True, "content_id": content.pk, "message": draft.message, "tags": draft.tags, "hashtag_text": draft.hashtag_text})
 
@@ -248,7 +265,7 @@ def facebook_preview(request):
                 "include_link": include_link,
                 "include_image": include_image,
                 "link": content.source_url if include_link else "",
-                "image": content.representative_image.url if include_image and content.representative_image else "",
+                "image": _absolute_image_url(request, content) if include_image and content.representative_image else "",
             }
             for channel in channels:
                 task_payloads[(content.pk, channel.pk)] = payload.copy()
@@ -287,9 +304,12 @@ def content_create(request):
 def content_update(request, pk):
     item = get_object_or_404(ContentItem, pk=pk, owner=request.user)
     if request.method == "POST":
+        old_name = item.representative_image.name
         form = ContentItemForm(request.POST, request.FILES, instance=item)
         if form.is_valid():
-            form.save()
+            updated = form.save()
+            if old_name and old_name != updated.representative_image.name:
+                updated.representative_image.storage.delete(old_name)
             messages.success(request, "콘텐츠가 수정되었습니다.")
             return redirect("contents:content_list")
     else:
