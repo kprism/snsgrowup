@@ -45,9 +45,7 @@ class DurableArticleImageTests(TestCase):
 
 
 from unittest.mock import Mock, patch
-import httpx
 from django.test import override_settings
-from openai import APIStatusError
 from .ai_service import AIGenerationError, AIPostDraft, generate_facebook_post
 from publishing.models import AutomationSetting, PublishingBatch, PublishingTask
 from social_channels.models import SocialPlatform, SocialAccount
@@ -67,11 +65,14 @@ class AIArticleTests(TestCase):
 
     @patch("contents.ai_service.OpenAI")
     def test_quota_error_does_not_leak_provider_message(self, client):
-        response = httpx.Response(429, request=httpx.Request("POST", "https://api.openai.com/v1/responses"))
-        client.return_value.responses.create.side_effect = APIStatusError(
-            "sensitive-error-string", response=response, body={"code": "insufficient_quota"})
-        with self.assertRaises(AIGenerationError) as caught:
-            generate_facebook_post(title="제목", body="내용")
+        class ProviderStatusError(Exception):
+            status_code = 429
+            code = "insufficient_quota"
+
+        client.return_value.responses.create.side_effect = ProviderStatusError("sensitive-error-string")
+        with patch("contents.ai_service.APIStatusError", ProviderStatusError):
+            with self.assertRaises(AIGenerationError) as caught:
+                generate_facebook_post(title="제목", body="내용")
         self.assertEqual(caught.exception.code, "quota")
         self.assertNotIn("sensitive-error-string", str(caught.exception))
 
