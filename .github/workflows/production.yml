@@ -13,21 +13,72 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      db:
+        image: postgres:16
+        env:
+          POSTGRES_DB: snsgrowup
+          POSTGRES_USER: snsgrowup
+          POSTGRES_PASSWORD: snsgrowup
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U snsgrowup"
+          --health-interval 2s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s --health-timeout 3s --health-retries 20
+    env:
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_DB: snsgrowup
+      POSTGRES_USER: snsgrowup
+      POSTGRES_PASSWORD: snsgrowup
+      CELERY_BROKER_URL: redis://127.0.0.1:6379/0
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:6379/1
+      SECRET_KEY: ci-only-not-for-production
     steps:
       - uses: actions/checkout@v4
-      - name: Django checks and tests
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install test dependencies
+        run: pip install -r requirements.txt
+      - name: Select and run related tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        shell: bash
         run: |
-          cp .env.example .env
-          docker compose up -d db redis
-          docker compose build web
-          docker compose run --rm --no-deps web python manage.py check
-          docker compose run --rm --no-deps web python manage.py test
-      - if: always()
-        run: docker compose down -v
+          set -euo pipefail
+          python scripts/test-ci-selection.py
+          LABELS=$(python scripts/select-ci-tests.py --base "$BASE_SHA")
+          if [[ -z "$LABELS" || " $LABELS " =~ " shorts " || " $LABELS " =~ " growth " || " $LABELS " =~ " publishing " ]]; then
+            if ! command -v ffmpeg >/dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y ffmpeg
+            fi
+          fi
+          python manage.py check
+          if [[ -z "$LABELS" ]]; then
+            echo "Full suite: shared or unclassified change"
+            python manage.py test --noinput
+          else
+            echo "Targeted suites: $LABELS"
+            read -ra SUITES <<< "$LABELS"
+            python manage.py test --noinput "${SUITES[@]}"
+          fi
   deploy:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 22
     permissions:
       contents: read
       id-token: write
@@ -38,18 +89,6 @@ jobs:
           workload_identity_provider: projects/801285688245/locations/global/workloadIdentityPools/github-pool/providers/github-provider
           service_account: github-deploy@snsgrowup.iam.gserviceaccount.com
       - uses: google-github-actions/setup-gcloud@v2
-      - name: Build and deploy
+      - name: Cloud Build and Cloud Run
         shell: bash
-        run: |
-          set -euo pipefail
-          IMAGE="asia-northeast3-docker.pkg.dev/snsgrowup/snsgrowup/web:$GITHUB_SHA"
-          OLD=$(gcloud run services describe snsgrowup --region=asia-northeast3 --format='value(status.traffic[0].revisionName)')
-          BUILD_DIR=$(mktemp -d)
-          git archive HEAD | tar -x -C "$BUILD_DIR"
-          gcloud builds submit "$BUILD_DIR" --project=snsgrowup --region=asia-northeast3 --tag="$IMAGE" --gcs-source-staging-dir=gs://snsgrowup_cloudbuild/source
-          gcloud run deploy snsgrowup --project=snsgrowup --region=asia-northeast3 --image="$IMAGE" --quiet
-          URL=$(gcloud run services describe snsgrowup --region=asia-northeast3 --format='value(status.url)')
-          if ! curl --fail --silent --show-error --location --retry 5 --retry-all-errors --max-time 60 "$URL/" -o /dev/null; then
-            gcloud run services update-traffic snsgrowup --region=asia-northeast3 --to-revisions="$OLD=100"
-            exit 1
-          fi
+        run: bash scripts/deploy-cloud-run.sh
