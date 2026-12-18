@@ -13,7 +13,7 @@ from publishing.models import AutomationSetting, PublishingBatch
 from publishing.services import create_publishing_batch, enqueue_batch_tasks
 from social_channels.models import SocialAccount
 
-from .ai_service import generate_facebook_post
+from .ai_service import AIGenerationError, generate_facebook_post
 from .forms import ContentItemForm
 from .models import ContentItem
 
@@ -95,19 +95,12 @@ def instagram_media(request, pk, token):
 def _quick_publish_payloads(*, request, owner, contents, channels):
     setting, _ = AutomationSetting.objects.get_or_create(owner=owner)
     payloads = {}
-    ai_fallbacks = 0
-
     for content in contents:
-        message = content.body.strip() or content.title
-        hashtags = ""
-        if setting.use_ai:
-            try:
-                draft = generate_facebook_post(title=content.title, body=content.body, source_url=content.source_url)
-                message = draft.message.strip() or message
-                if setting.auto_tags:
-                    hashtags = draft.hashtag_text.strip()
-            except Exception:
-                ai_fallbacks += 1
+        # This is an explicit AI action, independent of the automation toggle.
+        # Never enqueue raw content if generation fails.
+        draft = generate_facebook_post(title=content.title, body=content.body, source_url=content.source_url)
+        message = draft.message
+        hashtags = draft.hashtag_text if setting.auto_tags else ""
 
         for channel in channels:
             platform = channel.platform.code
@@ -124,7 +117,7 @@ def _quick_publish_payloads(*, request, owner, contents, channels):
                 "youtube_mode": "short" if platform == "youtube" else "",
             }
             payloads[(content.pk, channel.pk)] = payload
-    return payloads, ai_fallbacks
+    return payloads
 
 
 @login_required
@@ -160,12 +153,19 @@ def content_list(request):
             if image_required and selected_contents.filter(representative_image="").exists():
                 messages.error(request, "Instagram 게시와 YouTube 쇼츠 생성에는 대표이미지가 필요합니다. 대표이미지가 없는 콘텐츠를 제외해 주세요.")
                 return redirect("contents:content_list")
-            task_payloads, ai_fallbacks = _quick_publish_payloads(
-                request=request,
-                owner=request.user,
-                contents=list(selected_contents),
-                channels=list(selected_channels),
-            )
+            try:
+                task_payloads = _quick_publish_payloads(
+                    request=request,
+                    owner=request.user,
+                    contents=list(selected_contents),
+                    channels=list(selected_channels),
+                )
+            except AIGenerationError as exc:
+                messages.error(request, f"AI 게시가 중단되었습니다. {exc} (원문은 게시하지 않았습니다.)")
+                return redirect("contents:content_list")
+            except Exception:
+                messages.error(request, "AI 생성 중 오류가 발생했습니다. 원문은 게시하지 않았습니다.")
+                return redirect("contents:content_list")
             batch = create_publishing_batch(
                 owner=request.user,
                 contents=selected_contents,
@@ -175,11 +175,9 @@ def content_list(request):
             )
             queued = enqueue_batch_tasks(batch=batch)
             if queued:
-                message = f"선택한 콘텐츠 {queued}건을 채널별 AI 처리 후 랜덤 발행 Queue에 등록했습니다."
+                message = f"AI 게시문 생성 완료. 선택한 콘텐츠 {queued}건을 발행 대기열에 등록했습니다."
                 if selected_channels.filter(platform__code="youtube").exists():
                     message += " YouTube는 10초 한국어 음성 쇼츠를 자동 생성해 비공개 테스트 업로드합니다."
-                if ai_fallbacks:
-                    message += f" AI 생성에 실패한 {ai_fallbacks}건은 원문으로 등록했습니다."
                 messages.success(request, message)
                 return redirect("publishing:publish_result", pk=batch.pk)
             messages.warning(request, "Queue에 등록할 수 있는 SNS 작업이 없습니다. 채널 연결 상태를 확인해 주세요.")
@@ -215,8 +213,8 @@ def ai_facebook_draft(request):
     content = get_object_or_404(ContentItem, pk=content_id, owner=request.user)
     try:
         draft = generate_facebook_post(title=content.title, body=content.body, source_url=content.source_url)
-    except ValueError as exc:
-        return JsonResponse({"ok": False, "message": str(exc)}, status=400)
+    except AIGenerationError as exc:
+        return JsonResponse({"ok": False, "code": exc.code, "message": str(exc)}, status=400)
     except Exception:
         return JsonResponse({"ok": False, "message": "AI 생성에 실패했습니다. 잠시 후 다시 시도해 주세요."}, status=400)
 

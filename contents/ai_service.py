@@ -2,10 +2,19 @@ from __future__ import annotations
 
 import json
 import re
+import logging
 from dataclasses import dataclass
 
 from django.conf import settings
-from openai import OpenAI
+from openai import OpenAI, APIConnectionError, APITimeoutError, APIStatusError
+
+logger = logging.getLogger(__name__)
+
+
+class AIGenerationError(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass
@@ -30,10 +39,11 @@ def _normalize_tags(values) -> list[str]:
 
 
 def generate_facebook_post(*, title: str, body: str, source_url: str = "") -> AIPostDraft:
-    if not settings.OPENAI_API_KEY:
-        raise ValueError("OpenAI API Key가 설정되지 않았습니다.")
+    if not settings.OPENAI_API_KEY.strip():
+        raise AIGenerationError("not_configured", "AI 서비스가 아직 설정되지 않았습니다. 관리자에게 문의해 주세요.")
 
-    client = OpenAI(api_key=settings.OPENAI_API_KEY, timeout=20.0, max_retries=0)
+    client = OpenAI(api_key=settings.OPENAI_API_KEY.strip(), timeout=30.0, max_retries=0)
+    model = settings.OPENAI_POST_MODEL
     prompt = f"""
 다음 한국어 뉴스 기사를 Facebook 페이지용 게시문으로 바꿔라.
 
@@ -55,21 +65,66 @@ def generate_facebook_post(*, title: str, body: str, source_url: str = "") -> AI
 원문 URL: {source_url}
 """.strip()
 
-    response = client.responses.create(
-        model=settings.OPENAI_MODEL,
-        input=prompt,
-    )
-    raw = (response.output_text or "").strip()
+    schema = {
+        "type": "object",
+        "properties": {
+            "message": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["message", "tags"],
+        "additionalProperties": False,
+    }
+    options = {}
+    if model in {"gpt-6-luna", "gpt-6.1-terra"}:
+        options["reasoning"] = {"effort": "none"}
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", raw, re.DOTALL)
-        if not match:
-            raise ValueError("AI 응답을 해석할 수 없습니다.")
-        data = json.loads(match.group(0))
+        response = client.responses.create(
+            model=model,
+            input=prompt,
+            max_output_tokens=1200,
+            text={"format": {"type": "json_schema", "name": "news_post",
+                             "strict": True, "schema": schema}},
+            **options,
+        )
+    except APITimeoutError as exc:
+        logger.warning("AI post generation timed out")
+        raise AIGenerationError("timeout", "AI 응답이 지연되었습니다. 다시 생성해 주세요.") from exc
+    except APIConnectionError as exc:
+        logger.warning("AI post connection failed")
+        raise AIGenerationError("connection", "AI 서비스에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.") from exc
+    except APIStatusError as exc:
+        status = exc.status_code
+        code = getattr(exc, "code", None)
+        logger.warning("AI post API status=%s", status)
+        if status == 401:
+            error = ("authentication", "AI 서비스 인증에 실패했습니다. 관리자에게 문의해 주세요.")
+        elif status == 403:
+            error = ("permission", "AI 모델 접근 권한이 없습니다. 관리자에게 문의해 주세요.")
+        elif status == 404 or code == "model_not_found":
+            error = ("model_unavailable", "AI 모델을 사용할 수 없습니다. 관리자에게 문의해 주세요.")
+        elif status == 429 and code in {"insufficient_quota", "credit_balance_exhausted",
+              "billing_hard_limit_reached", "organization_spend_limit_exceeded",
+              "project_spend_limit_exceeded", "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded"}:
+            error = ("quota", "AI API 이용 한도 또는 잔액을 확인해 주세요. 관리자에게 문의해 주세요.")
+        elif status == 429:
+            error = ("rate_limit", "AI 요청이 많습니다. 잠시 후 다시 시도해 주세요.")
+        elif status == 400:
+            error = ("invalid_request", "AI 요청 설정을 확인해야 합니다. 관리자에게 문의해 주세요.")
+        else:
+            error = ("upstream", "AI 서비스 응답 오류입니다. 잠시 후 다시 시도해 주세요.")
+        logger.warning("AI post failure category=%s", error[0])
+        raise AIGenerationError(*error) from exc
 
-    message = str(data.get("message") or "").strip()
-    tags = _normalize_tags(data.get("tags"))
-    if not message:
-        raise ValueError("AI가 게시문을 생성하지 못했습니다.")
+    if getattr(response, "status", "completed") != "completed":
+        raise AIGenerationError("incomplete", "AI 답변이 완료되지 않았습니다. 다시 생성해 주세요.")
+    try:
+        data = json.loads((response.output_text or "").strip())
+        if not isinstance(data, dict) or not isinstance(data.get("message"), str) or not isinstance(data.get("tags"), list):
+            raise ValueError("invalid draft")
+        message = data["message"].strip()
+        tags = _normalize_tags(data["tags"])
+        if not message or not tags:
+            raise ValueError("empty draft")
+    except (ValueError, TypeError) as exc:
+        raise AIGenerationError("invalid_output", "AI 게시문 또는 추천 태그를 생성하지 못했습니다. 다시 시도해 주세요.") from exc
     return AIPostDraft(message=message, tags=tags)

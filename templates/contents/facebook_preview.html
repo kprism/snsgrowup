@@ -106,7 +106,7 @@
     count.textContent = selected;
     selectAll.checked = selected === checks.length && checks.length > 0;
     selectAll.indeterminate = selected > 0 && selected < checks.length;
-    button.disabled = selected === 0;
+    button.disabled = selected === 0 || checks.some(check => check.checked && check.closest('[data-preview-item]').dataset.aiState === 'generating');
     generateAll.disabled = selected === 0;
     button.textContent = selected > 1 ? `선택한 ${selected}건 일괄게시` : selected === 1 ? '선택한 콘텐츠 게시' : '게시할 콘텐츠를 선택하세요';
     checks.forEach(check => {
@@ -125,6 +125,8 @@
     const previewText = item.querySelector('[data-preview-text]');
     const previewTags = item.querySelector('[data-preview-tags]');
 
+    item.dataset.aiState = 'generating';
+    sync();
     oneButton.disabled = true;
     oneButton.textContent = '생성 중…';
     status.textContent = 'AI가 기사 내용을 분석하고 있습니다.';
@@ -142,15 +144,18 @@
       recommendedInput.value = data.hashtag_text || '';
       previewText.textContent = data.message;
       previewTags.textContent = data.hashtag_text || '';
+      item.dataset.aiState = 'success';
       status.textContent = 'AI 게시문과 추천 태그를 반영했습니다.';
       return true;
     } catch (error) {
+      item.dataset.aiState = 'failed';
       status.textContent = error.message;
       status.classList.add('is-error');
       return false;
     } finally {
       oneButton.disabled = false;
       oneButton.textContent = 'AI 다시 생성';
+      sync();
     }
   }
 
@@ -183,6 +188,11 @@
     if (!selected) {
       event.preventDefault();
       alert('게시할 콘텐츠를 한 건 이상 선택해 주세요.');
+      return;
+    }
+    if (checks.some(check => check.checked && check.closest('[data-preview-item]').dataset.aiState === 'failed') &&
+        !confirm('AI 생성에 실패한 콘텐츠가 있습니다. 현재 입력된 원문 또는 수정 문구로 게시하시겠습니까?')) {
+      event.preventDefault();
       return;
     }
     button.disabled = true;
