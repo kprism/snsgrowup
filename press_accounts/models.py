@@ -1,3 +1,5 @@
+import uuid
+
 from django.conf import settings
 from django.db import models
 
@@ -15,3 +17,18 @@ class PressProfile(models.Model):
 
     def __str__(self):
         return self.press_name
+
+
+class RSSCollectionJob(models.Model):
+    profile = models.OneToOneField(PressProfile, on_delete=models.CASCADE, related_name="rss_collection_job")
+    token = models.UUIDField(default=uuid.uuid4, unique=True)
+    state = models.CharField(max_length=12, default="PENDING")
+    entries = models.JSONField(default=list)
+    current = models.PositiveIntegerField(default=0)
+    total = models.PositiveIntegerField(default=0)
+    created = models.PositiveIntegerField(default=0)
+    skipped = models.PositiveIntegerField(default=0)
+    failed = models.PositiveIntegerField(default=0)
+    image_failed = models.PositiveIntegerField(default=0)
+    message = models.CharField(max_length=255, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
