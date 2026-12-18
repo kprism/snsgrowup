@@ -22,7 +22,7 @@
     </div>
   </div>
   <div class="rss-progress" id="rssProgress" hidden aria-live="polite">
-    <div class="rss-progress-copy"><div><strong id="rssProgressMessage">작업을 준비하고 있습니다.</strong><small id="rssProgressDetail">브라우저를 닫아도 서버에서 계속 처리됩니다.</small></div><b id="rssProgressPercent">0%</b></div>
+    <div class="rss-progress-copy"><div><strong id="rssProgressMessage">작업을 준비하고 있습니다.</strong><small id="rssProgressDetail">이 화면을 열어 두세요. 닫아도 다음 방문 시 이어서 수집합니다.</small></div><b id="rssProgressPercent">0%</b></div>
     <div class="rss-progress-track"><span id="rssProgressBar" style="width:0%"></span></div>
   </div>
 {% else %}
@@ -34,10 +34,49 @@
 {% if profile %}<script>
 (() => {
  const form=document.getElementById('rssCollectForm'),button=document.getElementById('rssCollectButton'),shell=document.getElementById('rssProgress'),bar=document.getElementById('rssProgressBar'),pct=document.getElementById('rssProgressPercent'),msg=document.getElementById('rssProgressMessage'),detail=document.getElementById('rssProgressDetail'),count=document.getElementById('rssArticleCount');
- let taskId='{{ active_task_id|escapejs }}';
- const paint=d=>{const v=Math.max(0,Math.min(100,Number(d.percent||0)));shell.hidden=false;bar.style.width=v+'%';pct.textContent=v+'%';msg.textContent=d.message||'처리 중입니다.';if(d.total)detail.textContent=`${d.current||0}/${d.total}건 처리`;};
- const poll=async()=>{if(!taskId)return;try{const r=await fetch(`/rss/collect/status/${encodeURIComponent(taskId)}/`,{credentials:'same-origin'}),d=await r.json();if(!r.ok)throw new Error(d.message||'상태 조회 실패');paint(d);if(d.state==='SUCCESS'){button.disabled=false;button.textContent='지금 수집';count.textContent=`${d.article_count||0}건`;detail.textContent=`신규 ${d.created||0}건 · 중복 ${d.skipped||0}건 · 제외 ${d.failed||0}건`;taskId='';return;}if(d.state==='FAILURE'){button.disabled=false;button.textContent='다시 수집';detail.textContent=d.message;taskId='';return;}setTimeout(poll,900);}catch(e){detail.textContent=e.message;setTimeout(poll,1800);}};
- form.addEventListener('submit',async e=>{e.preventDefault();if(button.disabled)return;button.disabled=true;button.textContent='수집 중';paint({percent:0,message:'RSS 작업을 등록하고 있습니다.'});const r=await fetch(form.action,{method:'POST',body:new FormData(form),credentials:'same-origin'}),d=await r.json();if(!r.ok){button.disabled=false;button.textContent='다시 수집';detail.textContent=d.message||'작업 등록 실패';return;}taskId=d.task_id;poll();});
+ let taskId='{{ active_task_id|escapejs }}', errors=0;
+ const csrf=form.querySelector('[name=csrfmiddlewaretoken]').value;
+ const paint=d=>{
+   const v=Math.max(0,Math.min(100,Number(d.percent||0)));
+   shell.hidden=false;bar.style.width=v+'%';pct.textContent=v+'%';
+   msg.textContent=d.message||'처리 중입니다.';
+   if(d.article_count!==undefined)count.textContent=d.article_count+'건';
+   if(d.total)detail.textContent=d.current+'/'+d.total+'건 처리 · 신규 '+(d.created||0)+'건 · 중복 '+(d.skipped||0)+'건';
+ };
+ const stop=(message,label='다시 수집')=>{shell.hidden=false;button.disabled=false;button.textContent=label;msg.textContent=message;};
+ const send=async url=>{
+   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),35000);
+   try{
+     const r=await fetch(url,{method:'POST',headers:{'X-CSRFToken':csrf},credentials:'same-origin',signal:controller.signal});
+     if(r.redirected)throw new Error('로그인 상태를 확인해 주세요.');
+     if(!r.ok)throw new Error('서버 응답을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+     return await r.json();
+   }finally{clearTimeout(timer);}
+ };
+ const poll=async()=>{
+   if(!taskId)return;
+   try{
+     const d=await send('/rss/collect/status/'+encodeURIComponent(taskId)+'/');
+     errors=0;paint(d);
+     if(d.state==='SUCCESS'){
+       stop(d.message,'지금 수집');
+       detail.textContent='신규 '+d.created+'건 · 중복 '+d.skipped+'건 · 제외 '+d.failed+'건 · 이미지 실패 '+d.image_failed+'건';
+       taskId='';return;
+     }
+     if(d.state==='FAILURE'){stop(d.message);taskId='';return;}
+     setTimeout(poll,350);
+   }catch(e){
+     if(++errors>=3){stop('수집이 일시 중단되었습니다. 다시 수집을 누르면 이어집니다.','수집 계속');detail.textContent=e.message;return;}
+     detail.textContent='연결을 다시 시도하고 있습니다.';setTimeout(poll,1500);
+   }
+ };
+ form.addEventListener('submit',async e=>{
+   e.preventDefault();if(button.disabled)return;
+   button.disabled=true;button.textContent='수집 중';errors=0;
+   paint({percent:0,message:'RSS 수집을 준비하고 있습니다.'});
+   try{const d=await send(form.action);taskId=d.task_id;paint(d);poll();}
+   catch(e){stop('수집을 시작하지 못했습니다.');detail.textContent=e.message;}
+ });
  if(taskId){button.disabled=true;button.textContent='수집 중';shell.hidden=false;poll();}
 })();
 </script>{% endif %}

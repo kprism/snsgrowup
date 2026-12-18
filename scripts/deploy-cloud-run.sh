@@ -64,7 +64,7 @@ OLD="$(jq -er '[.status.traffic[] | select((.percent // 0)>0) | "\(.revisionName
 URL="$(jq -er '.status.url' "$TMP/old.json")"
 TAG="ci-${SHA:0:12}"
 gcloud run deploy "$SERVICE" --project="$PROJECT" --region="$REGION" \
-  --image="$DEPLOY_IMAGE" --no-traffic --tag="$TAG" --quiet
+  --image="$DEPLOY_IMAGE" --command=sh --args=scripts/start-production.sh --no-traffic --tag="$TAG" --quiet
 # Tagged revision is tested before any production traffic is moved.
 gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" --format=json > "$TMP/new.json"
 REVISION="$(jq -er --arg tag "$TAG" '.status.traffic[] | select(.tag==$tag) | .revisionName' "$TMP/new.json")"
