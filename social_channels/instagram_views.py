@@ -12,6 +12,7 @@ from publishing.models import PublishingTask
 
 from . import facebook_oauth, instagram_oauth
 from .models import SocialAccount
+from .connection_helpers import connection_account, connection_failed, save_connection
 
 
 def _instagram_callback_uri(request):
@@ -20,22 +21,26 @@ def _instagram_callback_uri(request):
 
 @login_required
 def instagram_connect(request, pk):
-    account = get_object_or_404(SocialAccount.objects.select_related("platform"), pk=pk, user=request.user)
-    if account.platform.code != "instagram":
-        return HttpResponseBadRequest("Instagram 계정만 연결할 수 있습니다.")
-
+    account = connection_account(request, "instagram", pk)
+    redirect_uri = _instagram_callback_uri(request)
     if not facebook_oauth.is_configured():
-        messages.error(request, "Meta 앱 설정이 완료되지 않았습니다.")
-        return redirect("social_channels:account_list")
+        return render(request, "social_channels/connection_unavailable.html", {
+            "brand": "Instagram", "redirect_uri": redirect_uri,
+            "configuration_names": "META_APP_ID, META_APP_SECRET, META_LOGIN_CONFIG_ID",
+        })
 
+    request.session.pop(f"instagram_accounts_{account.pk}", None)
+    request.session.pop(f"instagram_permissions_{account.pk}", None)
     state = secrets.token_urlsafe(32)
     request.session["instagram_oauth_state"] = state
     request.session["instagram_oauth_account_id"] = account.pk
     request.session.modified = True
 
-    account.connection_status = SocialAccount.ConnectionStatus.PENDING
-    account.last_connection_error = ""
-    account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
+    # Keep a working connection intact until authorization succeeds.
+    if account.pk and not account.is_connected:
+        account.connection_status = SocialAccount.ConnectionStatus.PENDING
+        account.last_connection_error = ""
+        account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
 
     return redirect(
         facebook_oauth.authorization_url(
@@ -51,34 +56,19 @@ def instagram_callback(request):
     expected_state = request.session.pop("instagram_oauth_state", None)
     request.session.modified = True
 
-    if not account_id:
+    if account_id is None:
         messages.error(request, "Instagram 연결 세션이 만료되었습니다. 다시 시작해 주세요.")
         return redirect("social_channels:account_list")
 
-    account = get_object_or_404(
-        SocialAccount.objects.select_related("platform"),
-        pk=account_id,
-        user=request.user,
-        platform__code="instagram",
-    )
-
+    account = connection_account(request, "instagram", account_id)
     if not expected_state or request.GET.get("state") != expected_state:
-        account.connection_status = SocialAccount.ConnectionStatus.ERROR
-        account.last_connection_error = "OAuth 상태값이 일치하지 않습니다. 다시 연결해 주세요."
-        account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
-        messages.error(request, account.last_connection_error)
-        return redirect("social_channels:account_list")
-
+        return connection_failed(request, account, "Invalid OAuth state", "연결 시간이 만료되었습니다. 다시 연결해 주세요.")
     if request.GET.get("error"):
-        account.connection_status = SocialAccount.ConnectionStatus.ERROR
-        account.last_connection_error = request.GET.get("error_description", "Instagram 연결이 취소되거나 거부되었습니다.")
-        account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
-        messages.error(request, account.last_connection_error)
-        return redirect("social_channels:account_list")
+        return connection_failed(request, account, "Authorization declined", "연결이 취소되었습니다. 다시 연결해 주세요.")
 
     code = request.GET.get("code")
     if not code:
-        return HttpResponseBadRequest("인증 코드가 없습니다.")
+        return connection_failed(request, account, "Missing authorization code", "연결이 완료되지 않았습니다. 다시 시도해 주세요.")
 
     try:
         token_data = facebook_oauth.exchange_code(code=code, redirect_uri=_instagram_callback_uri(request))
@@ -87,21 +77,10 @@ def instagram_callback(request):
         pages = facebook_oauth.fetch_managed_pages(access_token=user_access_token)
         instagram_accounts = instagram_oauth.fetch_professional_accounts(pages=pages)
     except (facebook_oauth.FacebookOAuthError, instagram_oauth.InstagramOAuthError, KeyError) as exc:
-        account.connection_status = SocialAccount.ConnectionStatus.ERROR
-        account.last_connection_error = str(exc)
-        account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
-        messages.error(request, f"Instagram 연결에 실패했습니다: {exc}")
-        return redirect("social_channels:account_list")
+        return connection_failed(request, account, type(exc).__name__, "Instagram 연결에 실패했습니다. 다시 시도해 주세요.")
 
     if not instagram_accounts:
-        account.connection_status = SocialAccount.ConnectionStatus.ERROR
-        account.last_connection_error = (
-            "연결 가능한 Instagram 프로페셔널 계정을 찾지 못했습니다. "
-            "Instagram 계정을 비즈니스 또는 크리에이터 계정으로 전환하고 Facebook 페이지에 연결해 주세요."
-        )
-        account.save(update_fields=["connection_status", "last_connection_error", "updated_at"])
-        messages.error(request, account.last_connection_error)
-        return redirect("social_channels:account_list")
+        return connection_failed(request, account, "No eligible accounts", "연결할 Instagram 계정이 없습니다. 비즈니스 또는 크리에이터 계정을 Facebook 페이지에 연결해 주세요.")
 
     request.session[f"instagram_accounts_{account.pk}"] = instagram_accounts
     request.session[f"instagram_permissions_{account.pk}"] = permissions
@@ -111,9 +90,7 @@ def instagram_callback(request):
 
 @login_required
 def instagram_account_select(request, pk):
-    account = get_object_or_404(SocialAccount.objects.select_related("platform"), pk=pk, user=request.user)
-    if account.platform.code != "instagram":
-        return HttpResponseBadRequest("Instagram 계정만 연결할 수 있습니다.")
+    account = connection_account(request, "instagram", pk)
 
     session_key = f"instagram_accounts_{account.pk}"
     candidates = request.session.get(session_key) or []
@@ -128,19 +105,16 @@ def instagram_account_select(request, pk):
         if not selected:
             messages.error(request, "연결할 Instagram 계정을 선택해 주세요.")
         else:
-            account.external_account_id = selected["id"]
-            account.profile_name = selected.get("username") or selected.get("name") or "Instagram"
-            account.profile_url = selected.get("profile_url") or "https://www.instagram.com/"
-            account.access_token = selected["access_token"]
-            account.token_expires_at = None
-            account.connected_at = timezone.now()
-            account.connection_status = SocialAccount.ConnectionStatus.CONNECTED
-            account.last_connection_error = ""
-            account.granted_scopes = permissions
-            account.save()
+            account = save_connection(request, account, selected["id"], selected.get("profile_url") or "https://www.instagram.com/",
+                profile_name=selected.get("username") or selected.get("name") or "Instagram",
+                access_token=selected["access_token"], granted_scopes=permissions,
+                token_expires_at=None, connected_at=timezone.now(),
+                connection_status=SocialAccount.ConnectionStatus.CONNECTED, last_connection_error="")
+            if account is None:
+                return redirect("social_channels:account_list")
 
             request.session.pop(session_key, None)
-            request.session.pop(f"instagram_permissions_{account.pk}", None)
+            request.session.pop(f"instagram_permissions_{pk}", None)
             request.session.modified = True
 
             PublishingTask.objects.filter(

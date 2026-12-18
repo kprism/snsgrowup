@@ -20,6 +20,10 @@ class SocialAccountForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["platform"].queryset = self.fields["platform"].queryset.filter(is_active=True).order_by("name")
+        if self.instance.pk:
+            self.fields["platform"].disabled = True
+            if self.instance.external_account_id:
+                self.fields["profile_url"].disabled = True
 
     def clean_profile_url(self):
         return self.cleaned_data["profile_url"].strip()

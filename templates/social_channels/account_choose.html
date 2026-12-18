@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}SNS 계정 연결 | SNSGROWUP{% endblock %}
+{% block content %}
+<section class="form-shell">
+<div class="form-intro"><h1>SNS 계정 연결</h1><p>연결할 SNS를 선택하세요.</p></div>
+<div class="form-card channel-register-card">
+<div class="channel-visual-picker">
+<a class="channel-choice" href="{% url 'social_channels:facebook_connect' 0 %}">
+          <span class="channel-choice-icon facebook"><svg viewBox="0 0 24 24"><path d="M14 8h3V4h-3c-3 0-5 2-5 5v2H6v4h3v7h4v-7h3l1-4h-4V9c0-.7.3-1 1-1z"/></svg></span>
+          <span><strong>Facebook</strong><small>내 Facebook 페이지 연결</small></span>
+        </a>
+<a class="channel-choice" href="{% url 'social_channels:instagram_connect' 0 %}">
+          <span class="channel-choice-icon instagram"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1"/></svg></span>
+          <span><strong>Instagram</strong><small>내 Instagram 계정 연결</small></span>
+        </a>
+<button type="button" disabled class="channel-choice" data-platform-code="threads" aria-label="Threads 선택">
+          <span class="channel-choice-icon threads"><svg viewBox="0 0 24 24"><path d="M12 3c5 0 8 3 8 8 0 6-3 10-8 10-5 0-8-3-8-9 0-5 3-9 8-9zm0 4c-3 0-5 2-5 5 0 4 2 6 5 6 2 0 4-1 4-3 0-1-1-2-2-2-2 0-3 1-3 2 0 1 1 2 2 2 2 0 3-1 3-3 0-3-1-5-4-5z"/></svg></span>
+          <span><strong>Threads</strong><small>연결 준비 중</small></span>
+        </button>
+<a class="channel-choice" href="{% url 'social_channels:youtube_connect' 0 %}">
+          <span class="channel-choice-icon youtube"><svg viewBox="0 0 24 24"><path d="M21 7.5a3 3 0 0 0-2.1-2.1C17 5 12 5 12 5s-5 0-6.9.4A3 3 0 0 0 3 7.5C2.6 9.4 2.6 12 2.6 12s0 2.6.4 4.5a3 3 0 0 0 2.1 2.1C7 19 12 19 12 19s5 0 6.9-.4a3 3 0 0 0 2.1-2.1c.4-1.9.4-4.5.4-4.5s0-2.6-.4-4.5z"/><path class="play" d="m10 9 5 3-5 3z"/></svg></span>
+          <span><strong>YouTube</strong><small>내 YouTube 채널 연결</small></span>
+        </a>
+</div>
+<div class="actions"><a class="button soft" href="{% url 'social_channels:account_list' %}">취소</a></div>
+</div></section>
+{% endblock %}

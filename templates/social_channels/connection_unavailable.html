@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}{{ brand }} 연결 | SNSGROWUP{% endblock %}
+{% block content %}
+<section class="page-head compact-head"><div><h1>{{ brand }} 연결</h1></div></section>
+<section class="panel compact-panel"><div class="panel-body">
+<h2>지금은 연결할 수 없습니다</h2>
+<p>서비스 연결을 준비 중입니다. 잠시 후 다시 시도해 주세요.</p>
+{% if request.user.is_staff %}
+<details><summary>관리자용 설정 정보</summary><p>필요한 운영 환경변수: <code>{{ configuration_names }}</code></p><p>콜백 주소: <code>{{ redirect_uri }}</code></p></details>
+{% endif %}
+<a class="button primary" href="{% url 'social_channels:account_list' %}">확인</a>
+</div></section>
+{% endblock %}
