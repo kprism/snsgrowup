@@ -33,7 +33,7 @@ def generate_facebook_post(*, title: str, body: str, source_url: str = "") -> AI
     if not settings.OPENAI_API_KEY:
         raise ValueError("OpenAI API Key가 설정되지 않았습니다.")
 
-    client = OpenAI(api_key=settings.OPENAI_API_KEY)
+    client = OpenAI(api_key=settings.OPENAI_API_KEY, timeout=20.0, max_retries=0)
     prompt = f"""
 다음 한국어 뉴스 기사를 Facebook 페이지용 게시문으로 바꿔라.
 

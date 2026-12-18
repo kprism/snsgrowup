@@ -11,3 +11,6 @@ MIDDLEWARE = list(MIDDLEWARE)
 MIDDLEWARE.insert(1, "whitenoise.middleware.WhiteNoiseMiddleware")
 DATABASES["default"]["HOST"] = env("POSTGRES_HOST")
 DATABASES["default"]["PASSWORD"] = env("POSTGRES_PASSWORD")
+
+# Manual Facebook uploads run in a bounded web request, without Redis/Celery.
+WEB_FACEBOOK_PUBLISH = True

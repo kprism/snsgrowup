@@ -28,7 +28,7 @@ def _final_message(payload: dict) -> str:
     return "\n\n".join(part for part in parts if part)
 
 
-def _facebook_image_file(image_path: Path):
+def _facebook_image_file(image_path):
     """Keep local WebP storage, but upload a JPEG byte stream for broad API compatibility."""
     with Image.open(image_path) as source:
         image = source.convert("RGB")
@@ -56,7 +56,7 @@ def _queue_failure(queue_id: int | None, task: PublishingTask, message: str):
     if not queue:
         return
     setting, _ = AutomationSetting.objects.get_or_create(owner=task.batch.owner)
-    if setting.retry_enabled and queue.retry_count < len(RETRY_DELAYS):
+    if not (getattr(settings, "WEB_FACEBOOK_PUBLISH", False) and task.channel.platform.code == "facebook" and task.batch.action == "upload") and setting.retry_enabled and queue.retry_count < len(RETRY_DELAYS):
         delay = RETRY_DELAYS[queue.retry_count]
         queue.retry_count += 1
         queue.next_retry_at = timezone.now() + timedelta(seconds=delay)
@@ -79,13 +79,19 @@ def _fail_task(task: PublishingTask, queue_id: int | None, message: str, *, conn
 
 
 def _start_task(task: PublishingTask):
-    task.status = PublishingTask.Status.PROCESSING
-    task.started_at = timezone.now()
-    task.finished_at = None
-    task.attempt_count += 1
-    task.error_message = ""
-    task.save(update_fields=["status", "started_at", "finished_at", "attempt_count", "error_message", "updated_at"])
+    # Conditional claim also protects against overlapping worker/web requests.
+    from django.db.models import F
+    now = timezone.now()
+    claimed = PublishingTask.objects.filter(pk=task.pk).exclude(
+        status__in=[PublishingTask.Status.SUCCESS, PublishingTask.Status.PROCESSING]
+    ).update(status=PublishingTask.Status.PROCESSING, started_at=now,
+             finished_at=None, attempt_count=F("attempt_count") + 1,
+             error_message="", updated_at=now)
+    if not claimed:
+        return False
+    task.refresh_from_db()
     task.batch.refresh_status()
+    return True
 
 
 def _finish_task(task: PublishingTask, queue_id: int | None, external_id: str, external_url: str = ""):
@@ -106,8 +112,11 @@ def dispatch_due_publish_queues(limit: int = 20):
     now = timezone.now()
     dispatched = []
     with transaction.atomic():
+        queue_query = PublishQueue.objects.select_for_update(skip_locked=True)
+        if getattr(settings, "WEB_FACEBOOK_PUBLISH", False):
+            queue_query = queue_query.exclude(task__batch__action="upload", task__channel__platform__code="facebook")
         queues = list(
-            PublishQueue.objects.select_for_update(skip_locked=True)
+            queue_query
             .filter(
                 Q(status=PublishQueue.Status.SCHEDULED, scheduled_at__lte=now)
                 | Q(status=PublishQueue.Status.RETRY, next_retry_at__lte=now)
@@ -144,7 +153,8 @@ def publish_facebook_task(self, publishing_task_id: int, queue_id: int | None = 
     if not task.channel.is_connected or not task.channel.access_token or not task.channel.external_account_id:
         return _fail_task(task, queue_id, "Facebook 페이지 연결 또는 Page Access Token이 필요합니다.", connection_required=True)
 
-    _start_task(task)
+    if not _start_task(task):
+        return {"ok": False, "message": "이미 처리 중이거나 완료된 작업입니다."}
     payload = task.payload or {}
     message = _final_message(payload)
     page_id = task.channel.external_account_id
@@ -156,22 +166,25 @@ def publish_facebook_task(self, publishing_task_id: int, queue_id: int | None = 
         include_image = bool(payload.get("include_image")) and bool(task.content.representative_image)
         include_link = bool(payload.get("include_link")) and bool(payload.get("link"))
         if include_image:
-            image_path = Path(task.content.representative_image.path)
-            if not image_path.exists():
-                raise ValueError("대표이미지 파일을 찾을 수 없습니다.")
-            image_file = _facebook_image_file(image_path)
-            response = requests.post(
-                f"{graph_root}/photos",
-                data={"caption": message, "access_token": token, "published": "true"},
-                files={"source": (f"{image_path.stem}.jpg", image_file, "image/jpeg")},
-                timeout=60,
-            )
-            image_file.close()
+            if include_link:
+                message = "\n\n".join(part for part in (message, str(payload["link"])) if part)
+            try:
+                with task.content.representative_image.open("rb") as stored:
+                    image_file = _facebook_image_file(stored)
+            except (OSError, ValueError):
+                raise ValueError("대표이미지가 없습니다. RSS를 다시 수집한 뒤 게시해 주세요.")
+            with image_file:
+                response = requests.post(
+                    f"{graph_root}/photos",
+                    data={"caption": message, "access_token": token, "published": "true"},
+                    files={"source": ("article.jpg", image_file, "image/jpeg")},
+                    timeout=(5, 25),
+                )
         else:
             data = {"message": message, "access_token": token}
             if include_link:
                 data["link"] = str(payload.get("link"))
-            response = requests.post(f"{graph_root}/feed", data=data, timeout=45)
+            response = requests.post(f"{graph_root}/feed", data=data, timeout=(5, 25))
 
         result = response.json()
         if not response.ok or result.get("error"):
@@ -179,8 +192,12 @@ def publish_facebook_task(self, publishing_task_id: int, queue_id: int | None = 
             raise ValueError(error.get("message") or f"Facebook API 오류 HTTP {response.status_code}")
 
         external_id = str(result.get("post_id") or result.get("id") or "")
-        external_url = f"https://www.facebook.com/{external_id}" if external_id else ""
+        if not external_id:
+            raise ValueError("Facebook 게시 ID를 확인할 수 없습니다. 페이지를 확인한 뒤 다시 시도해 주세요.")
+        external_url = f"https://www.facebook.com/{external_id}"
         return _finish_task(task, queue_id, external_id, external_url)
+    except requests.RequestException:
+        return _fail_task(task, queue_id, "Facebook 응답을 확인하지 못했습니다. 중복 방지를 위해 실제 페이지를 확인한 뒤 재시도해 주세요.")
     except Exception as exc:
         return _fail_task(task, queue_id, str(exc))
 
@@ -205,7 +222,7 @@ def _instagram_image_preflight(image_url: str) -> tuple[bool, str]:
             f"HTTP {response.status_code}. Codespaces 포트 공개 상태 또는 PUBLIC_BASE_URL을 확인해 주세요."
         )
 
-    allowed_types = {"image/jpeg", "image/png", "image/webp"}
+    allowed_types = {"image/jpeg"}
     if content_type not in allowed_types:
         return False, (
             f"Instagram 대표이미지 URL이 실제 이미지가 아닙니다. "
@@ -241,7 +258,8 @@ def publish_instagram_task(self, publishing_task_id: int, queue_id: int | None =
     if not image_ok:
         return _fail_task(task, queue_id, image_error)
 
-    _start_task(task)
+    if not _start_task(task):
+        return {"ok": False, "message": "이미 처리 중이거나 완료된 작업입니다."}
     caption = _final_message(payload)
     ig_user_id = task.channel.external_account_id
     token = task.channel.access_token
@@ -437,7 +455,8 @@ def publish_youtube_short_task(self, publishing_task_id: int, queue_id: int | No
     if not task.content.representative_image:
         return _fail_task(task, queue_id, "YouTube 쇼츠 생성에는 대표이미지가 필요합니다.")
 
-    _start_task(task)
+    if not _start_task(task):
+        return {"ok": False, "message": "이미 처리 중이거나 완료된 작업입니다."}
     payload = task.payload or {}
     try:
         video_path, script = generate_news_short(content=task.content, task_id=task.pk)

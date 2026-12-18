@@ -177,7 +177,7 @@ def collect_entries(profile: PressProfile, entries: list[dict]) -> RSSCollectRes
                 result.created += 1
             else:
                 result.skipped += 1
-            if entry["image_url"] and not item.representative_image:
+            if entry["image_url"] and (not item.representative_image or not item.representative_image.storage.persistent_exists(item.representative_image.name)):
                 images.append((item, entry["image_url"]))
         except Exception:
             result.failed += 1

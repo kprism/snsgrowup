@@ -1,6 +1,7 @@
 import random
 from datetime import timedelta
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -73,7 +74,9 @@ def enqueue_batch_tasks(*, batch: PublishingBatch):
     for task in tasks:
         if task.channel.platform.code not in {"facebook", "instagram", "youtube"}:
             continue
-        delay = random.randint(minimum, maximum) if setting.use_random_delay else minimum
+        immediate = (created == 0 and batch.action == PublishingBatch.Action.UPLOAD and
+                     channel_is_web_facebook(task))
+        delay = 0 if immediate else (random.randint(minimum, maximum) if setting.use_random_delay else minimum)
         cursor += timedelta(seconds=delay)
         _, was_created = PublishQueue.objects.get_or_create(
             task=task,
@@ -95,6 +98,9 @@ def enqueue_batch_tasks(*, batch: PublishingBatch):
 
 @transaction.atomic
 def retry_task(*, task: PublishingTask):
+    task = PublishingTask.objects.select_for_update().get(pk=task.pk)
+    if task.status in (PublishingTask.Status.SUCCESS, PublishingTask.Status.PROCESSING):
+        return task
     status, error_message = _task_defaults(task.channel)
     task.status = status
     task.error_message = error_message
@@ -108,3 +114,31 @@ def retry_task(*, task: PublishingTask):
         queue.save(update_fields=["status", "scheduled_at", "next_retry_at", "last_error", "updated_at"])
     task.batch.refresh_status()
     return task
+
+
+def channel_is_web_facebook(task):
+    return getattr(settings, "WEB_FACEBOOK_PUBLISH", False) and task.channel.platform.code == "facebook"
+
+
+def execute_web_facebook(batch, task_id=None):
+    """Claim one explicitly requested, due Facebook upload without a broker."""
+    from .tasks import publish_facebook_task
+
+    if not getattr(settings, "WEB_FACEBOOK_PUBLISH", False) or batch.action != PublishingBatch.Action.UPLOAD:
+        return False
+    now = timezone.now()
+    with transaction.atomic():
+        queues = PublishQueue.objects.select_for_update(skip_locked=True).filter(
+            task__batch=batch, task__channel__platform__code="facebook",
+            task__status=PublishingTask.Status.PENDING,
+            status=PublishQueue.Status.SCHEDULED, scheduled_at__lte=now,
+        )
+        if task_id is not None:
+            queues = queues.filter(task_id=task_id)
+        queue = queues.order_by("scheduled_at", "pk").first()
+        if queue is None:
+            return False
+        queue.status = PublishQueue.Status.PROCESSING
+        queue.save(update_fields=["status", "updated_at"])
+    publish_facebook_task.run(queue.task_id, queue.pk)
+    return True

@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.db.models import Count, Q
@@ -8,7 +9,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from .forms import AutomationSettingForm
 from .models import AutomationSetting, PublishingBatch, PublishingTask, PublishQueue
-from .services import ensure_batch_tasks, retry_task
+from .services import ensure_batch_tasks, retry_task, execute_web_facebook, channel_is_web_facebook
 from .tasks import publish_facebook_task
 
 
@@ -182,7 +183,7 @@ def publish_result(request, pk):
         pk=pk,
         owner=request.user,
     )
-    return render(request, "publishing/publish_result.html", {"batch": batch})
+    return render(request, "publishing/publish_result.html", {"batch": batch, "web_facebook": getattr(settings, "WEB_FACEBOOK_PUBLISH", False) and batch.action == PublishingBatch.Action.UPLOAD})
 
 
 @login_required
@@ -204,10 +205,13 @@ def publish_status(request, pk):
     finished = success + failed + connection_required
     percent = round((finished / total) * 100) if total else 100
     done = total == finished
+    web_facebook = getattr(settings, "WEB_FACEBOOK_PUBLISH", False) and batch.action == PublishingBatch.Action.UPLOAD
+    can_advance = False
 
     response_tasks = []
     for task in tasks:
         _decorate_task_queue(task, now=now)
+        can_advance |= bool(web_facebook and task.channel.platform.code == "facebook" and task.status == PublishingTask.Status.PENDING and task.ui_queue_status == PublishQueue.Status.SCHEDULED and task.ui_eta_seconds == 0)
         response_tasks.append(
             {
                 "id": task.pk,
@@ -229,6 +233,7 @@ def publish_status(request, pk):
     return JsonResponse(
         {
             "done": done,
+            "can_advance": can_advance,
             "percent": percent,
             "total": total,
             "success": success,
@@ -239,6 +244,13 @@ def publish_status(request, pk):
             "tasks": response_tasks,
         }
     )
+
+
+@login_required
+@require_POST
+def publish_step(request, pk):
+    batch = get_object_or_404(PublishingBatch, pk=pk, owner=request.user)
+    return JsonResponse({"executed": execute_web_facebook(batch)})
 
 
 @login_required
@@ -258,6 +270,16 @@ def task_execute(request, pk):
     elif not task.channel.is_connected:
         messages.warning(request, "Facebook 페이지 연결이 필요합니다.")
     else:
+        if channel_is_web_facebook(task) and task.batch.action == PublishingBatch.Action.UPLOAD:
+            from django.db import transaction
+            with transaction.atomic():
+                locked = PublishingTask.objects.select_for_update().get(pk=task.pk)
+                if locked.status not in (PublishingTask.Status.PENDING, PublishingTask.Status.FAILED):
+                    return redirect("publishing:publish_result", pk=task.batch_id)
+                if locked.status == PublishingTask.Status.FAILED:
+                    locked = retry_task(task=locked)
+                PublishQueue.objects.get_or_create(task=locked, defaults={"scheduled_at": timezone.now()})
+            return redirect("publishing:publish_result", pk=task.batch_id)
         publish_facebook_task.delay(task.pk)
         messages.success(request, "Facebook 게시를 시작했습니다.")
         return redirect("publishing:publish_result", pk=task.batch_id)
@@ -272,7 +294,13 @@ def task_retry(request, pk):
         pk=pk,
         batch__owner=request.user,
     )
-    retry_task(task=task)
+    task = retry_task(task=task)
+    if task.status in (PublishingTask.Status.SUCCESS, PublishingTask.Status.PROCESSING):
+        messages.warning(request, "이미 완료되었거나 처리 중인 작업입니다.")
+        return redirect("publishing:batch_detail", pk=task.batch_id)
+    if channel_is_web_facebook(task) and task.batch.action == PublishingBatch.Action.UPLOAD and task.status == PublishingTask.Status.PENDING:
+        PublishQueue.objects.get_or_create(task=task, defaults={"scheduled_at": timezone.now()})
+        return redirect("publishing:publish_result", pk=task.batch_id)
     if task.status == PublishingTask.Status.CONNECTION_REQUIRED:
         messages.warning(request, "채널의 공식 API 연결이 필요합니다.")
     else:
