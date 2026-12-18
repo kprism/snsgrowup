@@ -120,7 +120,20 @@ MEDIA_ROOT = BASE_DIR / "media"
 PUBLIC_BASE_URL = env("PUBLIC_BASE_URL", default="").rstrip("/")
 
 OPENAI_API_KEY = env("OPENAI_API_KEY", default="")
-OPENAI_MODEL = env("OPENAI_MODEL", default="gpt-5-mini")
+_configured_openai_model = env("OPENAI_MODEL", default="").strip()
+_retired_openai_models = {"gpt-5-mini", "gpt-5-mini-2025-08-07"}
+OPENAI_MODEL = (
+    "gpt-6.1-terra"
+    if not _configured_openai_model or _configured_openai_model in _retired_openai_models
+    else _configured_openai_model
+)
+# Short news copy does not require an expensive reasoning model.
+OPENAI_POST_MODEL = env(
+    "OPENAI_POST_MODEL",
+    default="gpt-6-luna" if not _configured_openai_model or _configured_openai_model in _retired_openai_models else OPENAI_MODEL,
+).strip() or "gpt-6-luna"
+if OPENAI_POST_MODEL in _retired_openai_models:
+    OPENAI_POST_MODEL = "gpt-6-luna"
 
 FACEBOOK_APP_ID = env("FACEBOOK_APP_ID", default=env("META_APP_ID", default=""))
 FACEBOOK_APP_SECRET = env("FACEBOOK_APP_SECRET", default=env("META_APP_SECRET", default=""))
