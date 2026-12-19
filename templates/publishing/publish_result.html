@@ -34,7 +34,7 @@
 </style>
 
 <section class="page-head compact-head">
-  <div><span class="eyebrow">SNS PUBLISH</span><h1>SNS 게시</h1><p>콘텐츠 제작과 채널 발행을 처리하고 있습니다. 완료되면 결과가 자동으로 표시됩니다.</p></div>
+  <div><span class="eyebrow">SNS PUBLISH</span><h1>SNS 게시</h1><p>콘텐츠 제작과 채널 발행을 처리하고 있습니다. 완료되면 결과가 자동으로 표시됩니다. 게시가 끝날 때까지 이 화면을 열어 주세요.</p></div>
   <a class="button soft" href="{% url 'contents:content_list' %}">콘텐츠로 돌아가기</a>
 </section>
 
@@ -53,7 +53,7 @@
   </div>
 </div>
 
-<section class="panel compact-panel" id="publishResult" data-status-url="{% url 'publishing:publish_status' batch.pk %}" data-step-url="{% url 'publishing:publish_step' batch.pk %}" data-web="{% if web_facebook %}1{% else %}0{% endif %}">
+<section class="panel compact-panel" id="publishResult" data-status-url="{% url 'publishing:publish_status' batch.pk %}" data-step-url="{% url 'publishing:publish_step' batch.pk %}" data-web="{% if web_publish %}1{% else %}0{% endif %}">
   <div class="panel-head"><div><h2 id="publishTitle">게시 중입니다</h2><p id="publishMessage">콘텐츠 제작 및 SNS 전송을 준비하고 있습니다.</p></div><strong id="publishPercent">0%</strong></div>
   <div class="panel-body">
     <form id="publishCsrf" hidden>{% csrf_token %}</form>
@@ -101,7 +101,7 @@
       if (task.url && /^https:\/\//.test(task.url)) result = '<a href="' + escapeHtml(task.url) + '" target="_blank" rel="noopener">게시물 열기</a>';
       else if (task.error) result = '<span class="task-error">' + escapeHtml(task.error) + '</span>';
       else if (task.eta_seconds > 0) result = '<span class="muted-text">약 ' + task.eta_seconds + '초 후 예정</span>';
-      else if (task.status === 'processing') result = '<span class="muted-text">SNS 응답 확인 중</span>';
+      else if (task.status === 'processing' || task.queue_status === 'processing') result = '<span class="muted-text">SNS 응답 확인 중</span>';
       return '<tr><td><strong>' + escapeHtml(task.content) + '</strong></td><td>' + escapeHtml(task.channel) + '</td><td><span class="status-chip status-' + escapeHtml(task.status) + '">' + escapeHtml(task.status_label) + '</span></td><td>' + result + '</td></tr>';
     }).join('');
     if (data.done) {
@@ -126,9 +126,10 @@
       if (data.done) return;
       if (shell.dataset.web === '1' && data.can_advance) {
         modal.style.display = 'flex';
-        paintModal(data.percent, 'Facebook API로 게시하고 있습니다.');
+        const next = data.tasks.find(t => t.status === 'pending' && t.queue_status === 'scheduled' && t.eta_seconds === 0);
+        paintModal(data.percent, (next?.platform || 'SNS') + '에 콘텐츠를 전송하고 있습니다.');
         const controller = new AbortController();
-        const timer = setTimeout(()=>controller.abort(),40000);
+        const timer = setTimeout(()=>controller.abort(),870000);
         try {
           const result = await fetch(shell.dataset.stepUrl,{method:'POST',credentials:'same-origin',headers:{'X-CSRFToken':csrf},signal:controller.signal});
           if (!result.ok || result.redirected) throw new Error('게시 요청 상태를 확인할 수 없습니다.');
