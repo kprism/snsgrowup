@@ -1,12 +1,12 @@
 {% extends "base.html" %}
 {% load static %}
-{% block title %}Facebook 게시 미리보기 | SNSGROWUP{% endblock %}
+{% block title %}SNS 게시 미리보기 | SNSGROWUP{% endblock %}
 {% block extra_css %}<link rel="stylesheet" href="{% static 'css/facebook-preview.css' %}">{% endblock %}
 {% block content %}
 <section class="page-head compact-head preview-page-head">
   <div>
     <span class="eyebrow">FACEBOOK PREVIEW</span>
-    <h1>Facebook 게시 미리보기</h1>
+    <h1>SNS 게시 미리보기</h1>
     <p>AI 게시문과 추천 태그를 확인한 뒤 선택 콘텐츠를 한 번에 게시합니다.</p>
   </div>
 </section>
@@ -57,7 +57,7 @@
 
       <div class="preview-detail-grid">
         <div class="facebook-mockup compact-mockup">
-          <div class="facebook-mockup-head"><span class="brand-icon brand-facebook"><svg viewBox="0 0 24 24"><path d="M14 8h3V4h-3c-3 0-5 2-5 5v2H6v4h3v7h4v-7h3l1-4h-4V9c0-.7.3-1 1-1z"/></svg></span><div><strong>{{ facebook_channels.0.profile_name }}</strong><small>게시 전 미리보기</small></div></div>
+          <div class="facebook-mockup-head"><span class="brand-icon brand-{{ facebook_channels.0.platform.code }}">{% if facebook_channels.0.platform.code == "facebook" %}<svg viewBox="0 0 24 24"><path d="M14 8h3V4h-3c-3 0-5 2-5 5v2H6v4h3v7h4v-7h3l1-4h-4V9c0-.7.3-1 1-1z"/></svg>{% else %}{{ facebook_channels.0.platform.name|slice:":1" }}{% endif %}</span><div><strong>{{ facebook_channels.0.profile_name }}</strong><small>게시 전 미리보기</small></div></div>
           <p class="facebook-preview-text" data-preview-text>{{ item.body|default:item.title|truncatechars:180 }}</p>
           <p class="facebook-preview-tags" data-preview-tags></p>
           {% if item.representative_image %}<img src="{{ item.representative_image.url }}" alt="{{ item.title }}" class="facebook-preview-image">{% endif %}
