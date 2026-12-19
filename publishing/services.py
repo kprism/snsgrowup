@@ -75,7 +75,7 @@ def enqueue_batch_tasks(*, batch: PublishingBatch):
         if task.channel.platform.code not in {"facebook", "instagram", "youtube"}:
             continue
         immediate = (created == 0 and batch.action == PublishingBatch.Action.UPLOAD and
-                     channel_is_web_facebook(task))
+                     channel_is_web_publish(task))
         delay = 0 if immediate else (random.randint(minimum, maximum) if setting.use_random_delay else minimum)
         cursor += timedelta(seconds=delay)
         _, was_created = PublishQueue.objects.get_or_create(
@@ -116,29 +116,73 @@ def retry_task(*, task: PublishingTask):
     return task
 
 
-def channel_is_web_facebook(task):
-    return getattr(settings, "WEB_FACEBOOK_PUBLISH", False) and task.channel.platform.code == "facebook"
+WEB_PLATFORMS = ("facebook", "instagram", "youtube")
 
 
-def execute_web_facebook(batch, task_id=None):
-    """Claim one explicitly requested, due Facebook upload without a broker."""
-    from .tasks import publish_facebook_task
+def channel_is_web_publish(task):
+    return (
+        task.batch.action == PublishingBatch.Action.UPLOAD
+        and (
+            (getattr(settings, "WEB_SNS_PUBLISH", False) and task.channel.platform.code in WEB_PLATFORMS)
+            or (getattr(settings, "WEB_FACEBOOK_PUBLISH", False) and task.channel.platform.code == "facebook")
+        )
+    )
 
-    if not getattr(settings, "WEB_FACEBOOK_PUBLISH", False) or batch.action != PublishingBatch.Action.UPLOAD:
+
+def execute_web_publish(batch, *, public_base_url=""):
+    """Claim one due manual upload per batch; never execute completed/claimed tasks."""
+    from .tasks import publish_facebook_task, publish_instagram_task, publish_youtube_short_task
+
+    if batch.action != PublishingBatch.Action.UPLOAD:
+        return False
+    platforms = WEB_PLATFORMS if getattr(settings, "WEB_SNS_PUBLISH", False) else (
+        ("facebook",) if getattr(settings, "WEB_FACEBOOK_PUBLISH", False) else ()
+    )
+    if not platforms:
         return False
     now = timezone.now()
     with transaction.atomic():
-        queues = PublishQueue.objects.select_for_update(skip_locked=True).filter(
-            task__batch=batch, task__channel__platform__code="facebook",
+        PublishingBatch.objects.select_for_update().get(pk=batch.pk)
+        if PublishQueue.objects.filter(task__batch=batch, status=PublishQueue.Status.PROCESSING).exists():
+            return False
+        queue = PublishQueue.objects.select_for_update(skip_locked=True).filter(
+            task__batch=batch, task__channel__platform__code__in=platforms,
             task__status=PublishingTask.Status.PENDING,
             status=PublishQueue.Status.SCHEDULED, scheduled_at__lte=now,
-        )
-        if task_id is not None:
-            queues = queues.filter(task_id=task_id)
-        queue = queues.order_by("scheduled_at", "pk").first()
+        ).select_related("task__channel__platform").order_by("scheduled_at", "pk").first()
         if queue is None:
             return False
+        previous = PublishingTask.objects.filter(batch=batch, finished_at__isnull=False).order_by("-finished_at").first()
+        if previous and queue.random_delay:
+            earliest = previous.finished_at + timedelta(seconds=queue.random_delay)
+            if earliest > now:
+                if queue.scheduled_at < earliest:
+                    queue.scheduled_at = earliest
+                    queue.save(update_fields=["scheduled_at", "updated_at"])
+                return False
         queue.status = PublishQueue.Status.PROCESSING
         queue.save(update_fields=["status", "updated_at"])
-    publish_facebook_task.run(queue.task_id, queue.pk)
+        platform = queue.task.channel.platform.code
+
+    try:
+        if platform == "facebook":
+            publish_facebook_task.run(queue.task_id, queue.pk)
+        elif platform == "instagram":
+            publish_instagram_task.run(queue.task_id, queue.pk, public_base_url=public_base_url)
+        else:
+            publish_youtube_short_task.run(queue.task_id, queue.pk)
+    finally:
+        # Retain spacing after an overdue batch is resumed rather than bursting all posts.
+        with transaction.atomic():
+            PublishingBatch.objects.select_for_update().get(pk=batch.pk)
+            cursor = timezone.now()
+            for pending in PublishQueue.objects.select_for_update().filter(
+                task__batch=batch, status=PublishQueue.Status.SCHEDULED,
+                task__status=PublishingTask.Status.PENDING,
+            ).order_by("scheduled_at", "pk"):
+                earliest = cursor + timedelta(seconds=pending.random_delay)
+                if pending.scheduled_at < earliest:
+                    pending.scheduled_at = earliest
+                    pending.save(update_fields=["scheduled_at", "updated_at"])
+                cursor = pending.scheduled_at
     return True
