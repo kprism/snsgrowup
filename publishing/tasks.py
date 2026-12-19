@@ -56,7 +56,8 @@ def _queue_failure(queue_id: int | None, task: PublishingTask, message: str):
     if not queue:
         return
     setting, _ = AutomationSetting.objects.get_or_create(owner=task.batch.owner)
-    if not (getattr(settings, "WEB_FACEBOOK_PUBLISH", False) and task.channel.platform.code == "facebook" and task.batch.action == "upload") and setting.retry_enabled and queue.retry_count < len(RETRY_DELAYS):
+    from .services import channel_is_web_publish
+    if not channel_is_web_publish(task) and setting.retry_enabled and queue.retry_count < len(RETRY_DELAYS):
         delay = RETRY_DELAYS[queue.retry_count]
         queue.retry_count += 1
         queue.next_retry_at = timezone.now() + timedelta(seconds=delay)
@@ -113,7 +114,9 @@ def dispatch_due_publish_queues(limit: int = 20):
     dispatched = []
     with transaction.atomic():
         queue_query = PublishQueue.objects.select_for_update(skip_locked=True)
-        if getattr(settings, "WEB_FACEBOOK_PUBLISH", False):
+        if getattr(settings, "WEB_SNS_PUBLISH", False):
+            queue_query = queue_query.exclude(task__batch__action="upload", task__channel__platform__code__in=("facebook", "instagram", "youtube"))
+        elif getattr(settings, "WEB_FACEBOOK_PUBLISH", False):
             queue_query = queue_query.exclude(task__batch__action="upload", task__channel__platform__code="facebook")
         queues = list(
             queue_query
@@ -237,11 +240,13 @@ def _instagram_image_preflight(image_url: str) -> tuple[bool, str]:
 
 
 @shared_task(bind=True)
-def publish_instagram_task(self, publishing_task_id: int, queue_id: int | None = None):
+def publish_instagram_task(self, publishing_task_id: int, queue_id: int | None = None, *, public_base_url=""):
     task = PublishingTask.objects.select_related(
         "batch", "batch__owner", "content", "channel__platform",
     ).get(pk=publishing_task_id)
 
+    if not _start_task(task):
+        return {"ok": False, "message": "이미 처리 중이거나 완료된 작업입니다."}
     if task.channel.platform.code != "instagram":
         return _fail_task(task, queue_id, "Instagram 작업이 아닙니다.")
     if not task.channel.is_connected or not task.channel.access_token or not task.channel.external_account_id:
@@ -251,6 +256,14 @@ def publish_instagram_task(self, publishing_task_id: int, queue_id: int | None =
 
     payload = task.payload or {}
     image_url = str(payload.get("image") or "").strip()
+    if not task.content.representative_image:
+        return _fail_task(task, queue_id, "Instagram 게시에는 대표이미지가 필요합니다.")
+    base = (getattr(settings, "PUBLIC_BASE_URL", "") or public_base_url).rstrip("/")
+    if base and task.content.representative_image:
+        from django.core import signing
+        from django.urls import reverse
+        token = signing.TimestampSigner(salt="instagram-media").sign(str(task.content_id))
+        image_url = base + reverse("contents:instagram_media", kwargs={"pk": task.content_id, "token": token})
     if not image_url.startswith("https://"):
         return _fail_task(task, queue_id, "Instagram 이미지는 Meta가 접근할 수 있는 공개 HTTPS URL이어야 합니다. PUBLIC_BASE_URL 또는 Codespaces 포트 공개 설정을 확인해 주세요.")
 
@@ -258,8 +271,6 @@ def publish_instagram_task(self, publishing_task_id: int, queue_id: int | None =
     if not image_ok:
         return _fail_task(task, queue_id, image_error)
 
-    if not _start_task(task):
-        return {"ok": False, "message": "이미 처리 중이거나 완료된 작업입니다."}
     caption = _final_message(payload)
     ig_user_id = task.channel.external_account_id
     token = task.channel.access_token
@@ -292,11 +303,13 @@ def publish_instagram_task(self, publishing_task_id: int, queue_id: int | None =
             )
             status_result = status_response.json()
             status_code = str(status_result.get("status_code") or "").upper()
-            if status_code in {"FINISHED", "PUBLISHED"}:
+            if status_code == "FINISHED":
                 break
-            if status_code in {"ERROR", "EXPIRED"}:
+            if status_code in {"ERROR", "EXPIRED", "PUBLISHED"}:
                 raise ValueError(status_result.get("status") or f"Instagram 컨테이너 상태: {status_code}")
             time.sleep(2)
+        else:
+            raise ValueError("Instagram 이미지 처리가 아직 완료되지 않았습니다. 잠시 후 재시도해 주세요.")
 
         publish_response = requests.post(
             f"{graph_root}/{ig_user_id}/media_publish",
@@ -309,18 +322,30 @@ def publish_instagram_task(self, publishing_task_id: int, queue_id: int | None =
             raise ValueError(error.get("message") or f"Instagram 게시 오류 HTTP {publish_response.status_code}")
 
         media_id = str(publish_result.get("id") or "")
-        permalink = ""
-        if media_id:
+        if not media_id:
+            raise ValueError("Instagram 게시 ID를 확인할 수 없습니다. 실제 채널을 확인한 뒤 재시도해 주세요.")
+        # Persist success before optional permalink lookup, so a lookup failure never
+        # turns a published post into an automatically retried job.
+        result = _finish_task(task, queue_id, media_id)
+        try:
             detail = requests.get(
                 f"{graph_root}/{media_id}",
                 params={"fields": "permalink", "access_token": token},
-                timeout=30,
+                timeout=10,
             )
             if detail.ok:
                 permalink = str((detail.json() or {}).get("permalink") or "")
-        return _finish_task(task, queue_id, media_id, permalink)
+                if permalink.startswith("https://"):
+                    PublishingTask.objects.filter(pk=task.pk).update(external_post_url=permalink)
+                    result["external_post_url"] = permalink
+        except Exception:
+            pass
+        return result
+    except requests.RequestException:
+        return _fail_task(task, queue_id, "Instagram 응답을 확인하지 못했습니다. 실제 게시물을 확인한 뒤 재시도해 주세요.")
     except Exception as exc:
         return _fail_task(task, queue_id, str(exc))
+
 
 
 def _youtube_access_token(channel) -> str:

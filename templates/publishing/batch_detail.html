@@ -9,7 +9,7 @@
 {% block content %}
 <section class="page-head compact-head">
   <div><span class="eyebrow">PUBLISHING JOB</span><h1>발행 작업 #{{ batch.pk }}</h1><p>{{ batch.get_action_display }} · {{ batch.created_at|date:"Y.m.d H:i" }}</p></div>
-  <a class="button soft" href="{% url 'publishing:batch_list' %}">작업 목록</a>
+  <div>{% if web_resume %}<a class="button primary" href="{% url 'publishing:publish_result' batch.pk %}">게시 계속하기</a> {% endif %}<a class="button soft" href="{% url 'publishing:batch_list' %}">작업 목록</a></div>
 </section>
 
 {% if messages %}{% for message in messages %}<div class="notice{% if message.tags == 'warning' or message.tags == 'error' %} notice-error{% endif %}">{{ message }}</div>{% endfor %}{% endif %}
@@ -70,7 +70,7 @@
             {% elif task.status == 'failed' or task.status == 'connection_required' %}
               <form method="post" action="{% url 'publishing:task_retry' task.pk %}">{% csrf_token %}<button class="button soft button-small" type="submit">재시도</button></form>
             {% elif task.ui_queue.status == 'scheduled' or task.ui_queue.status == 'retry' %}
-              <span class="muted-text">자동 대기</span>
+              {% if web_resume %}<a href="{% url 'publishing:publish_result' batch.pk %}">게시 화면에서 계속</a>{% else %}<span class="muted-text">자동 대기</span>{% endif %}
             {% elif task.status == 'processing' %}
               <span class="muted-text">처리 중</span>
             {% else %}
