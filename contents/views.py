@@ -184,7 +184,10 @@ def content_list(request):
             return redirect("publishing:batch_detail", pk=batch.pk)
         elif action not in PublishingBatch.Action.values:
             messages.error(request, "실행할 작업을 선택해 주세요.")
-        elif action == PublishingBatch.Action.UPLOAD and selected_channels.filter(platform__code="facebook").exists():
+        elif action == PublishingBatch.Action.UPLOAD and selected_channels.filter(platform__code__in=["facebook", "instagram", "youtube"]).exists():
+            if selected_channels.exclude(platform__code__in=["facebook", "instagram", "youtube"]).exists():
+                messages.error(request, "현재 Facebook, Instagram, YouTube 게시를 지원합니다.")
+                return redirect("contents:content_list")
             request.session[PREVIEW_SESSION_KEY] = {
                 "content_ids": list(selected_contents.values_list("pk", flat=True)),
                 "channel_ids": list(selected_channels.values_list("pk", flat=True)),
@@ -229,7 +232,7 @@ def facebook_preview(request):
     action = selection.get("action")
 
     contents, channels = _selected_objects(user=request.user, content_ids=content_ids, channel_ids=channel_ids)
-    facebook_channels = channels.filter(platform__code="facebook")
+    facebook_channels = channels.filter(platform__code__in=["facebook", "instagram", "youtube"])
 
     if action != PublishingBatch.Action.UPLOAD or not contents.exists() or not channels.exists() or not facebook_channels.exists():
         messages.warning(request, "미리보기 선택 정보가 없거나 만료되었습니다. 콘텐츠를 다시 선택해 주세요.")
@@ -245,6 +248,13 @@ def facebook_preview(request):
         selected_contents = contents.filter(pk__in=publish_content_ids)
         if not selected_contents.exists():
             messages.error(request, "게시할 콘텐츠를 한 건 이상 선택해 주세요.")
+            return render(request, "contents/facebook_preview.html", {"contents": contents, "channels": channels, "facebook_channels": facebook_channels})
+
+        if channels.filter(platform__code__in=["instagram", "youtube"]).exists() and any(
+            not content.representative_image or request.POST.get(f"include_image_{content.pk}") != "on"
+            for content in selected_contents
+        ):
+            messages.error(request, "Instagram 및 YouTube 게시에는 대표이미지가 필요합니다.")
             return render(request, "contents/facebook_preview.html", {"contents": contents, "channels": channels, "facebook_channels": facebook_channels})
 
         common_hashtags = request.POST.get("hashtags", "").strip()
@@ -274,9 +284,9 @@ def facebook_preview(request):
         request.session.pop(PREVIEW_SESSION_KEY, None)
         request.session.modified = True
         if queued:
-            messages.success(request, f"Facebook 콘텐츠 {queued}건을 랜덤 간격 발행 Queue에 등록했습니다.")
+            messages.success(request, f"SNS 콘텐츠 {queued}건을 순차 발행 대기열에 등록했습니다.")
         else:
-            messages.warning(request, "Queue에 등록할 수 있는 Facebook 작업이 없습니다. 채널 연결 상태를 확인해 주세요.")
+            messages.warning(request, "대기열에 등록할 수 있는 SNS 작업이 없습니다. 채널 연결 상태를 확인해 주세요.")
         return redirect("publishing:publish_result", pk=batch.pk)
 
     return render(request, "contents/facebook_preview.html", {"contents": contents, "channels": channels, "facebook_channels": facebook_channels})
