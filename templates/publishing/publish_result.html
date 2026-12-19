@@ -86,12 +86,14 @@
   const makingStep = document.getElementById('makingStep');
   const csrf = document.querySelector('#publishCsrf [name=csrfmiddlewaretoken]').value;
   let errors = 0;
+  let stepInFlight = false;
+  let stepUncertain = false;
   const escapeHtml = value => String(value || '').replace(/[&<>'"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
-  const paintModal = (value, copy) => {
+  const paintModal = (value, copy, label = "실제 완료 건수 기준") => {
     makingPercent.textContent = value + '%';
     makingBar.style.width = value + '%';
     makingCopy.textContent = copy;
-    makingStep.textContent = '실제 완료 건수 기준';
+    makingStep.textContent = label;
   };
   const render = data => {
     percent.textContent = data.percent + '%';
@@ -101,7 +103,7 @@
       if (task.url && /^https:\/\//.test(task.url)) result = '<a href="' + escapeHtml(task.url) + '" target="_blank" rel="noopener">게시물 열기</a>';
       else if (task.error) result = '<span class="task-error">' + escapeHtml(task.error) + '</span>';
       else if (task.eta_seconds > 0) result = '<span class="muted-text">약 ' + task.eta_seconds + '초 후 예정</span>';
-      else if (task.status === 'processing' || task.queue_status === 'processing') result = '<span class="muted-text">SNS 응답 확인 중</span>';
+      else if (task.status === 'processing' || task.queue_status === 'processing') result = '<span class="muted-text">' + escapeHtml(task.stage_label || '처리 상태 확인 중') + '</span>';
       return '<tr><td><strong>' + escapeHtml(task.content) + '</strong></td><td>' + escapeHtml(task.channel) + '</td><td><span class="status-chip status-' + escapeHtml(task.status) + '">' + escapeHtml(task.status_label) + '</span></td><td>' + result + '</td></tr>';
     }).join('');
     if (data.done) {
@@ -124,24 +126,39 @@
       render(data);
       errors = 0;
       if (data.done) return;
-      if (shell.dataset.web === '1' && data.can_advance) {
+      const active = data.tasks.find(t => t.status === 'processing' || t.queue_status === 'processing');
+      if (active?.stale) {
+        modal.style.display = 'none';
+        message.textContent = '처리 시간이 초과되었습니다. 실제 SNS 게시 여부와 상세 기록을 확인해 주세요.';
+      } else if (active || stepInFlight) {
         modal.style.display = 'flex';
-        const next = data.tasks.find(t => t.status === 'pending' && t.queue_status === 'scheduled' && t.eta_seconds === 0);
-        paintModal(data.percent, (next?.platform || 'SNS') + '에 콘텐츠를 전송하고 있습니다.');
-        const controller = new AbortController();
-        const timer = setTimeout(()=>controller.abort(),870000);
-        try {
-          const result = await fetch(shell.dataset.stepUrl,{method:'POST',credentials:'same-origin',headers:{'X-CSRFToken':csrf},signal:controller.signal});
-          if (!result.ok || result.redirected) throw new Error('게시 요청 상태를 확인할 수 없습니다.');
-        } finally {
-          clearTimeout(timer);
-          modal.style.display = 'none';
+        if (active?.stage_label) {
+          paintModal(active.stage_percent, active.stage_label, '실제 작업 단계 기준 · 단계별 진행률');
+        } else {
+          paintModal(data.percent, active?.platform ? active.platform + ' 처리 상태 확인 중' : '게시 작업 시작 중');
         }
-        window.setTimeout(poll, 250);
       } else {
         modal.style.display = 'none';
-        window.setTimeout(poll, 1500);
       }
+      if (shell.dataset.web === '1' && data.can_advance && !stepInFlight && !stepUncertain) {
+        stepInFlight = true;
+        modal.style.display = 'flex';
+        paintModal(data.percent, '게시 작업을 시작하고 있습니다.');
+        const controller = new AbortController();
+        const timer = setTimeout(()=>controller.abort(),870000);
+        // Do not block status polling on a potentially long video-generation request.
+        fetch(shell.dataset.stepUrl,{method:'POST',credentials:'same-origin',headers:{'X-CSRFToken':csrf},signal:controller.signal})
+          .then(result => {
+            if (!result.ok || result.redirected) throw new Error('게시 요청 상태를 확인할 수 없습니다.');
+          })
+          .catch(() => { stepUncertain = true; })
+          .finally(() => { clearTimeout(timer); stepInFlight = false; });
+      }
+      if (stepUncertain) {
+        modal.style.display = 'none';
+        message.textContent = '서버 응답이 지연되었습니다. 실제 SNS와 상세 기록을 확인해 주세요. 중복 게시를 방지하기 위해 자동 재전송하지 않습니다.';
+      }
+      window.setTimeout(poll, 1500);
     } catch (error) {
       modal.style.display = 'none';
       title.textContent = '게시 상태 확인 지연';
