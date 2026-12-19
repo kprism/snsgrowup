@@ -208,8 +208,19 @@ def publish_status(request, pk):
     done = total == finished
     can_advance = False
 
+    youtube_stages = {
+        "prepare": (5, "대표이미지 확인 중"),
+        "script": (15, "AI 뉴스 브리핑 작성 중"),
+        "speech": (30, "한국어 음성 제작 중"),
+        "anchor": (45, "아나운서 영상 준비 중"),
+        "render": (65, "쇼츠 영상 합성 중"),
+        "upload": (85, "YouTube 영상 전송 중"),
+        "confirm": (95, "YouTube 게시 결과 확인 중"),
+    }
     response_tasks = []
     for task in tasks:
+        stage = (task.payload or {}).get("youtube_stage") if task.channel.platform.code == "youtube" and task.status == PublishingTask.Status.PROCESSING else None
+        stage_percent, stage_label = youtube_stages.get(stage, (None, ""))
         _decorate_task_queue(task, now=now)
         can_advance |= bool(channel_is_web_publish(task) and task.status == PublishingTask.Status.PENDING and task.ui_queue_status == PublishQueue.Status.SCHEDULED and task.ui_eta_at is not None and task.ui_eta_at <= now)
         response_tasks.append(
@@ -217,6 +228,9 @@ def publish_status(request, pk):
                 "id": task.pk,
                 "status": task.status,
                 "status_label": task.get_status_display(),
+                "stage_percent": stage_percent,
+                "stage_label": stage_label,
+                "stale": bool((task.status == PublishingTask.Status.PROCESSING or task.ui_queue_status == PublishQueue.Status.PROCESSING) and (now - task.updated_at).total_seconds() > 900),
                 "content": task.content.title,
                 "channel": task.channel.profile_name,
                 "platform": task.channel.platform.name,
