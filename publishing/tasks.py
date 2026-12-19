@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import re
+import subprocess
 import time
 from collections import Counter
 from datetime import timedelta
@@ -19,6 +21,8 @@ from shorts.services import ShortsGenerationError, generate_news_short
 from social_channels import youtube_oauth
 
 from .models import AutomationSetting, PublishQueue, PublishingTask
+
+logger = logging.getLogger(__name__)
 
 RETRY_DELAYS = [300, 900, 1800, 3600, 7200]
 
@@ -482,9 +486,19 @@ def publish_youtube_short_task(self, publishing_task_id: int, queue_id: int | No
 
     if not _start_task(task):
         return {"ok": False, "message": "이미 처리 중이거나 완료된 작업입니다."}
-    payload = task.payload or {}
+    payload = dict(task.payload or {})
+    stage = "prepare"
+
+    def set_stage(value):
+        nonlocal stage
+        stage = value
+        payload["youtube_stage"] = value
+        PublishingTask.objects.filter(pk=task.pk).update(payload=payload, updated_at=timezone.now())
+        logger.info("YouTube task %s stage %s", task.pk, value)
+
     try:
-        video_path, script = generate_news_short(content=task.content, task_id=task.pk)
+        video_path, script = generate_news_short(content=task.content, task_id=task.pk, progress=set_stage)
+        set_stage("upload")
         token = _youtube_access_token(task.channel)
         tags = _youtube_tags(
             title=task.content.title,
@@ -506,16 +520,19 @@ def publish_youtube_short_task(self, publishing_task_id: int, queue_id: int | No
             description=description,
             tags=tags,
         )
+        set_stage("confirm")
         video_id = str(result.get("id") or "")
         if not video_id:
             raise ValueError("YouTube가 업로드된 영상 ID를 반환하지 않았습니다.")
         payload["youtube_short_script"] = script
         payload["generated_video"] = str(video_path.relative_to(settings.MEDIA_ROOT))
-        payload["youtube_privacy"] = "public"
+        payload["youtube_privacy"] = (result.get("status") or {}).get("privacyStatus", "unknown")
         payload["youtube_tags"] = tags
         payload["youtube_hashtags"] = hashtags
         task.payload = payload
         task.save(update_fields=["payload", "updated_at"])
         return _finish_task(task, queue_id, video_id, f"https://www.youtube.com/watch?v={video_id}")
-    except (ShortsGenerationError, youtube_oauth.YouTubeOAuthError, Exception) as exc:
+    except (subprocess.TimeoutExpired, requests.Timeout):
+        return _fail_task(task, queue_id, f"YouTube 처리 시간 초과 ({stage}). 실제 YouTube Studio에 게시됐는지 확인 후 다시 시도해 주세요.")
+    except Exception as exc:
         return _fail_task(task, queue_id, str(exc))
