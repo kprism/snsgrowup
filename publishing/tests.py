@@ -151,3 +151,41 @@ class WebSocialQueueTests(TestCase):
         self.client.force_login(other)
         self.assertEqual(self.client.post(step).status_code, 404)
         self.assertEqual(batch.tasks.get().publish_queue.status, "scheduled")
+
+    @patch("publishing.tasks._youtube_upload")
+    @patch("publishing.tasks._youtube_access_token", return_value="token")
+    @patch("publishing.tasks.generate_news_short")
+    def test_youtube_reports_real_steps_and_completes(self, generate, access, upload):
+        from pathlib import Path
+        from django.conf import settings
+        platform, _ = SocialPlatform.objects.get_or_create(code="youtube", defaults={"name":"YouTube"})
+        self.channel.platform = platform
+        self.channel.granted_scopes = ["https://www.googleapis.com/auth/youtube.upload"]
+        self.channel.save(update_fields=["platform", "granted_scopes"])
+        batch, step, status = self.make_batch()
+
+        def check_stage(expected, percent):
+            state = self.client.get(status).json()
+            self.assertFalse(state["done"])
+            self.assertEqual(state["percent"], 0)
+            self.assertEqual(state["tasks"][0]["stage_percent"], percent)
+            self.assertEqual(batch.tasks.get().payload["youtube_stage"], expected)
+
+        def video(**kwargs):
+            for name, percent in [("prepare",5), ("script",15), ("speech",30), ("anchor",45), ("render",65)]:
+                kwargs["progress"](name)
+                check_stage(name, percent)
+            return Path(settings.MEDIA_ROOT) / "shorts" / "test.mp4", "News briefing"
+
+        def send(**kwargs):
+            check_stage("upload", 85)
+            return {"id":"video123", "status":{"privacyStatus":"public"}}
+
+        generate.side_effect = video
+        upload.side_effect = send
+        self.assertTrue(self.client.post(step).json()["executed"])
+        state = self.client.get(status).json()
+        self.assertEqual((state["success"], state["percent"], state["done"]), (1,100,True))
+        self.assertEqual(batch.tasks.get().external_post_id, "video123")
+        self.assertFalse(self.client.post(step).json()["executed"])
+        upload.assert_called_once()
