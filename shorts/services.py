@@ -88,7 +88,7 @@ def _short_script(*, title: str, body: str) -> str:
     if not settings.OPENAI_API_KEY:
         return fallback or title[:70]
 
-    client = OpenAI(api_key=settings.OPENAI_API_KEY)
+    client = OpenAI(api_key=settings.OPENAI_API_KEY, timeout=25.0, max_retries=0)
     prompt = f"""
 다음 뉴스 기사로 10초짜리 유튜브 쇼츠용 한국어 뉴스 브리핑 멘트를 작성하세요.
 규칙:
@@ -107,7 +107,11 @@ def _short_script(*, title: str, body: str) -> str:
 본문: {(body or '')[:3500]}
 """.strip()
     try:
-        response = client.responses.create(model=settings.OPENAI_MODEL, input=prompt)
+        model = getattr(settings, "OPENAI_POST_MODEL", settings.OPENAI_MODEL)
+        options = {"model": model, "input": prompt, "max_output_tokens": 300}
+        if model.startswith(("gpt-6-luna", "gpt-6.1-terra")):
+            options["reasoning"] = {"effort": "none"}
+        response = client.responses.create(**options)
         text = re.sub(r"\s+", " ", (response.output_text or "").strip())
         return text[:140] or fallback or title[:70]
     except Exception:
@@ -320,7 +324,7 @@ def _stitch_anchor_videos(
 
             command = [
                 "ffmpeg",
-                "-y",
+                "-y", "-filter_threads", "1",
                 "-i", str(source),
 
                 "-an",
@@ -341,8 +345,8 @@ def _stitch_anchor_videos(
                 "-r", "30",
                 "-vsync", "cfr",
 
-                "-c:v", "libx264",
-                "-preset", "medium",
+                "-c:v", "libx264", "-threads", "2",
+                "-preset", "veryfast",
                 "-crf", "18",
                 "-pix_fmt", "yuv420p",
 
@@ -388,7 +392,7 @@ def _stitch_anchor_videos(
         # -----------------------------------------------------
         command = [
             "ffmpeg",
-            "-y",
+            "-y", "-filter_threads", "1",
 
             "-f", "concat",
             "-safe", "0",
@@ -410,8 +414,8 @@ def _stitch_anchor_videos(
             "-r", "30",
             "-vsync", "cfr",
 
-            "-c:v", "libx264",
-            "-preset", "medium",
+            "-c:v", "libx264", "-threads", "2",
+            "-preset", "veryfast",
             "-crf", "18",
             "-pix_fmt", "yuv420p",
 
@@ -440,8 +444,10 @@ def _stitch_anchor_videos(
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def generate_news_short(*, content, task_id: int) -> tuple[Path, str]:
+def generate_news_short(*, content, task_id: int, progress=None) -> tuple[Path, str]:
     """Create a static-background 10-second vertical news Short."""
+    report = progress or (lambda stage: None)
+    report("prepare")
     if not content.representative_image:
         raise ShortsGenerationError("YouTube 쇼츠 생성에는 대표이미지가 필요합니다.")
 
@@ -452,6 +458,7 @@ def generate_news_short(*, content, task_id: int) -> tuple[Path, str]:
     output_dir = Path(settings.MEDIA_ROOT) / "shorts"
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / f"youtube-short-{task_id}.mp4"
+    report("script")
     script = _short_script(title=content.title, body=content.body)
     anchor_candidates = _anchor_video_candidates()
 
@@ -463,6 +470,7 @@ def generate_news_short(*, content, task_id: int) -> tuple[Path, str]:
         caption_path = temp_dir / "caption.png"
         anchor_path = temp_dir / "anchor.png"
 
+        report("speech")
         _image_jpeg(image_path, jpg_path)
         _speech_mp3(text=script, output_path=speech_path)
 
@@ -472,6 +480,7 @@ def generate_news_short(*, content, task_id: int) -> tuple[Path, str]:
         # The Short is no longer forcibly cut at exactly 10 seconds.
         short_duration = min(max(speech_duration + 0.35, 5.0), 15.0)
 
+        report("anchor")
         anchor_video_path = None
 
         if anchor_candidates:
@@ -489,53 +498,48 @@ def generate_news_short(*, content, task_id: int) -> tuple[Path, str]:
         if not anchor_video_path:
             _make_anchor_card(output_path=anchor_path)
 
-        # Keep the article image completely still. Lanczos scaling preserves detail
-        # better than the previous zoompan pipeline and avoids visible frame motion.
-        background_filter = (
-            "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,"
-            "crop=1080:1920,setsar=1,format=yuv420p"
-        )
+        report("render")
+        # Composite the static article, headline and caption once, not for
+        # every frame. Keep the moving presenter as the only video overlay.
+        background_path = temp_dir / "background.png"
+        with Image.open(jpg_path) as source:
+            background = ImageOps.fit(source.convert("RGBA"), (1080, 1920), method=Image.Resampling.LANCZOS)
+        with Image.open(title_path) as title_image:
+            background.alpha_composite(title_image.convert("RGBA"), (0, 0))
+        with Image.open(caption_path) as caption_image:
+            background.alpha_composite(caption_image.convert("RGBA"), (26, 1110))
+        background.convert("RGB").save(background_path)
 
         command = [
-            "ffmpeg", "-y",
-            "-framerate", "30", "-loop", "1", "-i", str(jpg_path),
-            "-framerate", "30", "-loop", "1", "-i", str(title_path),
-            "-framerate", "30", "-loop", "1", "-i", str(caption_path),
+            "ffmpeg", "-y", "-filter_complex_threads", "1",
+            "-framerate", "30", "-loop", "1", "-i", str(background_path),
         ]
-
         if anchor_video_path:
             command += ["-i", str(anchor_video_path)]
             anchor_has_alpha = os.getenv("SHORTS_ANCHOR_HAS_ALPHA", "0").strip().lower() in {"1", "true", "yes", "on"}
             if anchor_has_alpha:
-                anchor_filter = "[3:v]fps=30,scale=430:-1:flags=lanczos:force_original_aspect_ratio=decrease,format=rgba[anchor]"
+                anchor_filter = "[1:v]fps=30,scale=430:-1:flags=lanczos,format=rgba[anchor]"
             else:
                 similarity = os.getenv("SHORTS_ANCHOR_CHROMA_SIMILARITY", "0.22").strip() or "0.22"
                 blend = os.getenv("SHORTS_ANCHOR_CHROMA_BLEND", "0.08").strip() or "0.08"
                 anchor_filter = (
-                    f"[3:v]fps=30,scale=430:-1:flags=lanczos:force_original_aspect_ratio=decrease,"
+                    f"[1:v]fps=30,scale=430:-1:flags=lanczos,"
                     f"chromakey=0x00FF00:{similarity}:{blend},format=rgba[anchor]"
                 )
         else:
             command += ["-framerate", "30", "-loop", "1", "-i", str(anchor_path)]
-            anchor_filter = "[3:v]format=rgba[anchor]"
+            anchor_filter = "[1:v]format=rgba[anchor]"
 
         command += ["-i", str(speech_path)]
-
         filter_complex = (
-            f"[0:v]{background_filter}[bg];"
-            "[1:v]format=rgba[title];"
-            "[2:v]format=rgba[caption];"
             f"{anchor_filter};"
-            "[bg][title]overlay=0:0:format=auto[v1];"
-            "[v1][caption]overlay=26:1110:format=auto[v2];"
-            "[v2][anchor]overlay=W-w-24:H-h-30:format=auto[v]"
+            "[0:v][anchor]overlay=W-w-24:H-h-30:format=auto[v]"
         )
-
         command += [
             "-filter_complex", filter_complex,
-            "-map", "[v]", "-map", "4:a:0",
+            "-map", "[v]", "-map", "2:a:0",
             "-t", f"{short_duration:.3f}",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "18",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "160k",
             "-af", f"apad=pad_dur={short_duration:.3f}",
